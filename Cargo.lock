@@ -688,8 +688,8 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "meshcore"
-version = "0.10.24"
-source = "git+https://github.com/chrstnwhlrt/meshcore-rs?tag=v0.10.24#1ea235761a499491aec83bacb0a78f3f4d23aae6"
+version = "0.10.25"
+source = "git+https://github.com/chrstnwhlrt/meshcore-rs?tag=v0.10.25#1a54d485d02f1122ef61fd1ea63e827ead5a4db4"
 dependencies = [
  "aes",
  "bluer",
