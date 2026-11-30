@@ -297,6 +297,8 @@ async fn dispatch(c: &mut Ctx<'_>, name: &str) -> CmdResult {
         "req_owner" | "ro" => remote::req_owner(c).await,
         "req_clock" => remote::req_clock(c).await,
         "req_telemetry" | "rt" => remote::req_telemetry(c).await,
+        "sub_telemetry" => remote::sub_telemetry(c).await,
+        "unsub_telemetry" => remote::unsub_telemetry(c).await,
         "req_status" | "rs" => remote::req_status(c).await,
         "req_mma" | "rm" => remote::req_mma(c).await,
         "req_acl" | "ra" => remote::req_acl(c).await,

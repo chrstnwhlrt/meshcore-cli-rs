@@ -238,7 +238,10 @@ fn root_commands(
         &mut root,
         &["reload_contacts", "rc", "aliases", "aliases_load", "alias"],
     );
-    root.node("handler_attach", leaves(&["rxlog", "msgs", "chan_data"]));
+    root.node(
+        "handler_attach",
+        leaves(&["rxlog", "msgs", "chan_data", "telemetry"]),
+    );
     add_leaves(&mut root, &["handler_detach", "handlers"]);
     for key in [
         "login",
@@ -247,6 +250,8 @@ fn root_commands(
         "req_neighbours",
         "logout",
         "req_telemetry",
+        "sub_telemetry",
+        "unsub_telemetry",
         "req_binary",
         "req_mma",
         "req_owner",
@@ -347,6 +352,8 @@ fn contact_commands() -> CompletionTree {
         "change_flags",
         "reset_advert_time",
         "req_telemetry",
+        "sub_telemetry",
+        "unsub_telemetry",
         "req_binary",
         "forget_password",
     ])

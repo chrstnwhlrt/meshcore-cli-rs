@@ -73,7 +73,7 @@ pub fn command_help() -> &'static str {
     alias <key> <cmd>      : create an alias for key, see ?alias
     aliases                : list all aliases
     aliases_load           : load aliases from a file
-    handler_attach <d> <c> : attach c as a handler for d (rxlog|msgs|chan_data)
+    handler_attach <d> <c> : attach c as a handler for d (rxlog|msgs|chan_data|telemetry)
     handler_detach <n>     : detach an handler (from its handle n)
     handlers               : list attached handlers
     echo <text>            : prints text
@@ -125,6 +125,8 @@ pub fn command_help() -> &'static str {
     change_flags <ct> <f>  : change contact flags (tel_l|tel_a|star) cf
     req_acl <ct>           : requests access control list for node  ra
     req_telemetry <ct>     : prints telemetry data as json          rt
+    sub_telemetry c d md   : subscribe to pushed telemetry, see ?telemetry
+    unsub_telemetry <ct>   : unsubscribe from pushed telemetry
     req_regions <ct>       : prints regions from repeater           rr
     req_owner <ct>         : prints owner for a repeater            ro
     req_clock <ct>         : prints repeater timestamp (for sync)
@@ -175,6 +177,8 @@ pub fn help_for(cmdname: &str) -> String {
         c if c.contains("path") => PATH_HELP,
         c if c.contains("alias") || c == "@" => ALIAS_HELP,
         "lc" | "contacts" | "list" => LC_HELP,
+        c if c.contains("telemetry") => TELEMETRY_HELP,
+        c if c.contains("handler") => HANDLER_HELP,
         _ => return format!("Sorry, no help yet for {cmdname}\n"),
     };
     // the reference prints each text with an empty line after it
@@ -495,6 +499,34 @@ Output format is given as a string with one character by field. Name is always d
 Use get/set lc_output_format to get or set default value
 
 Type filter is given as a string of types (1 or c: client, 2 or r: repeater, 3 or o: room, 4 or s: sensor).
+";
+
+/// `?req_telemetry`, `?sub_telemetry` and any name with "telemetry" in it.
+const TELEMETRY_HELP: &str = r"req_telemetry/sub_telemetry/unsub_telemetry: telemetry management in meshcore-cli
+
+There are two ways to deal with telemetry in meshcore:
+
+Pulled telemetry is the historical way. In meshcore-cli this is done by issuing a `req_telemetry` command on a contact. A json structure obtained from lpp encoded value will be returned if you have the rights to access telemetry.
+
+There is also a pushed telemetry way. You have to subscribe to the node for getting the data, which will be pushed to you whenever a change is noticed.
+
+ In meshcore-cli, to subscribe for telemetry you have to issue a `sub_telemetry` command. This command has three arguments: the contact, the duration of the registration (in seconds by default but can be specified by appending m or h) and the min_deltas structure, which describes the triggers for telemetry push. Min_delta can be sent as a json_encoding structure (same as the one issued by req_telemetry) or a compact structure, where each sensor is specified using the chan:lpp_type:delta format (ex: 1:voltage:0.1,1:temperature:0.5 will look for .1 variation in voltage and .5 variation in temperature from channel 1).
+
+ Once you are subscribed, handlers mechanisms can be used to print the value using your own filters. You can subscribe to the telemetry handler by using `handler_attach telemetry <command>`.
+
+ To unsubscribe from pushed telemetry, call `unsub_telemetry` with the contact.
+
+";
+
+/// `?handler_attach`, `?handlers` and any name with "handler" in it.
+const HANDLER_HELP: &str = r"handler_attach/handler_detach/handlers: special handling for incoming data
+
+meshcore-cli lets you attach shell processes to msgs, rxlog, chan_data or telemetry
+
+ * `handler_attach <d> <c>` attaches command `c` to the handler `d` (which can be msgs, rxlog, chan_data or telemetry). It returns a handle number.
+
+ * `handler_detach <n>` detaches handler with number `n`
+ * `handlers` lists current handlers
 ";
 
 /// Help of the repeater mode (`-r`).

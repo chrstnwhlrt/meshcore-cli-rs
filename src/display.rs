@@ -388,6 +388,8 @@ pub fn spawn_event_task(app: Arc<App>) -> tokio::task::JoinHandle<()> {
                 Event::PathUpdate(key) => handle_path_update(&app, &key.to_string()),
                 Event::NewContact(_) => handle_new_contact(&app, &to_value(&event)),
                 Event::RxLog(_) => handle_log_rx(&app, &to_value(&event)),
+                // a sensor's push for a subscription (`handle_telemetry`)
+                Event::PushedTelemetry(_) => app.handlers.enqueue("telemetry", &to_value(&event)),
                 Event::ContactMessage(_) | Event::ChannelMessage(_) | Event::ChannelData(_)
                     if app.msgs_subscribed.load(Ordering::Relaxed) =>
                 {

@@ -132,7 +132,7 @@ pub async fn aliases_load(c: &mut Ctx<'_>) -> CmdResult {
     Ok(argnum)
 }
 
-/// `handler_attach <rxlog|msgs|chan_data> <cmd>`.
+/// `handler_attach <rxlog|msgs|chan_data|telemetry> <cmd>`.
 pub fn handler_attach(c: &mut Ctx<'_>) -> CmdResult {
     let kind = c.arg(1)?.to_string();
     let cmd = c.arg(2)?.to_string();

@@ -297,6 +297,36 @@ pub(crate) fn py_repr_str(s: &str) -> String {
     out
 }
 
+/// Python's `repr()` of a bytes object: `b'..'`, printable ASCII as it is,
+/// `\t`, `\n`, `\r` and `\xNN` for the rest.
+pub(crate) fn py_repr_bytes(bytes: &[u8]) -> String {
+    let quote = if bytes.contains(&b'\'') && !bytes.contains(&b'"') {
+        b'"'
+    } else {
+        b'\''
+    };
+    let mut out = String::from("b");
+    out.push(char::from(quote));
+    for &b in bytes {
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            b'\t' => out.push_str("\\t"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b if b == quote => {
+                out.push('\\');
+                out.push(char::from(b));
+            }
+            0x20..=0x7e => out.push(char::from(b)),
+            b => {
+                let _ = write!(out, "\\x{b:02x}");
+            }
+        }
+    }
+    out.push(char::from(quote));
+    out
+}
+
 /// Containers nested deeper are read and checked by [`py_loads`] but kept
 /// as `null`, so that no value too deep to drop is built.
 const MAX_DEPTH: usize = 100;
@@ -596,6 +626,19 @@ fn scan_number(s: &[char], start: usize) -> Option<(Value, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bytes_repr_like_python() {
+        // repr() of Python 3.14
+        assert_eq!(
+            py_repr_bytes(&[0x8a, 0x01, 0xff, b'3']),
+            r"b'\x8a\x01\xff3'"
+        );
+        assert_eq!(py_repr_bytes(b"a'\\"), r#"b"a'\\""#);
+        assert_eq!(py_repr_bytes(b"'\""), r#"b'\'"'"#);
+        assert_eq!(py_repr_bytes(b"\t\n\r\x7f "), r"b'\t\n\r\x7f '");
+        assert_eq!(py_repr_bytes(b""), "b''");
+    }
 
     #[test]
     fn loads_like_python() {

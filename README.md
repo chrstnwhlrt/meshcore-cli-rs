@@ -16,7 +16,7 @@ It is a port of [meshcore-cli](https://github.com/meshcore-dev/meshcore-cli), th
 
 ## Status
 
-The port follows meshcore-cli 1.6.10 (commit `34355c9` from 2026-11-11), with meshcore_py 2.3.22 as the reference for the protocol.
+The port follows meshcore-cli 1.6.11 (commit `2456b11` from 2026-11-29), with meshcore_py 2.3.22 as the reference for the protocol.
 
 Devices are reached over a serial port (USB), TCP or BLE. BLE goes through BlueZ and is available on Linux only (feature `ble`, on by default); on other systems the BLE options are accepted and ignored.
 
@@ -132,10 +132,16 @@ Tab completes commands, contacts and parameters. The history is kept in `~/.conf
 
 ### Handlers
 
-`handler_attach <type> <command>` starts a command and writes every event of the type (`rxlog`, `msgs` or `chan_data`) as one JSON line to its stdin. What the command prints is shown. `handlers` lists the handlers, `handler_detach <n>` stops one.
+`handler_attach <type> <command>` starts a command and writes every event of the type (`rxlog`, `msgs`, `chan_data` or `telemetry`) as one JSON line to its stdin. What the command prints is shown. `handlers` lists the handlers, `handler_detach <n>` stops one.
 
 ```bash
 meshcore-cli-rs -s /dev/ttyUSB0 handler_attach rxlog "jq -c .payload_typename" chat
+```
+
+`telemetry` gets the readings a sensor pushes after `sub_telemetry <contact> <duration> <min deltas>`, which needs a login with read access. The duration is in seconds, or in minutes and hours with `m` and `h`. The min deltas are the least changes that make the sensor push, given as `channel:type:change` items separated by commas or as JSON like `req_telemetry` prints it. `unsub_telemetry <contact>` ends the subscription, and `?telemetry` explains more.
+
+```bash
+meshcore-cli-rs -s /dev/ttyUSB0 login Sensor1 password handler_attach telemetry "jq -c .lpp" sub_telemetry Sensor1 1h 1:temperature:0.5,1:voltage:0.1 chat
 ```
 
 ### Repeater mode
@@ -173,6 +179,7 @@ Fixed in this port, where the reference fails or prints wrong data:
 
 - `path <ct>` with `-j` fails in the reference (it reads `out_path_hash_len`, which contacts do not have); here it prints the hash size in bytes under that name. Without `-j` the reference prints no newline after the path, so chained output runs together.
 - `req_binary` calls a function meshcore_py does not have; here it sends the request and prints the answer.
+- `sub_telemetry` sends the min deltas in the layout the sensor reads them with, as meshcore-rs encodes them: humidity in two bytes of 0.1 %, and each value rounded to the type's step, where meshcore_py uses pycayennelpp's table and cuts off the rest. A value this layout cannot hold is refused with the reason, such as a temperature beyond 3276.7 °C, which the reference sends wrapped around. A sensor's answer cut short prints `None` after an error line, where the reference prints what the bytes there give. `NaN` and the infinities in JSON min deltas count as `null`, which Python reads as numbers. The meshcore-rs README lists the details.
 - A trace to a contact (`trace` and `dtrace` in chat mode) uses the path hash size of the contact instead of the node setting, and 3-byte hashes are no longer reversed twice.
 - `sync_msgs` does not stop at hidden channel data, `apply_to ... send` no longer changes the text for the following contacts, and the completion of sensor commands no longer changes the one of repeaters.
 - `node_discover` collects every answer. The reference waits anew after each answer and can miss one that arrives right after it. It also checks for known contacts before loading them, so on the command line `add_discovered -a` adds known repeaters again under their key prefix; here the contacts are loaded first.

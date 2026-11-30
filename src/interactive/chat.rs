@@ -49,6 +49,7 @@ fn is_contact_command(line: &str) -> bool {
         || line.starts_with("advert_path")
         || word("ap")
         || line.starts_with("reset_advert_time")
+        || line.starts_with("unsub_telemetry")
         || line.starts_with("logout")
 }
 
@@ -382,6 +383,22 @@ pub async fn process_contact_chat_line(
                 rest.to_string()
             };
             let args = vec![first, name, text];
+            process_cmds(app, &args, json, sink, "\n").await;
+            return Ok(true);
+        }
+        // the line split again at each space, for the command with two
+        // parameters; the second missing is an IndexError there
+        let words: Vec<&str> = line.split(' ').collect();
+        if words[0] == "sub_telemetry" {
+            let Some(deltas) = words.get(2) else {
+                return Err(super::Raised::Index("list index out of range".to_string()));
+            };
+            let args = vec![
+                words[0].to_string(),
+                name,
+                words[1].to_string(),
+                (*deltas).to_string(),
+            ];
             process_cmds(app, &args, json, sink, "\n").await;
             return Ok(true);
         }

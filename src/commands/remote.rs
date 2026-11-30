@@ -711,6 +711,477 @@ pub async fn req_telemetry(c: &mut Ctx<'_>) -> CmdResult {
     Ok(1)
 }
 
+/// `sub_telemetry <ct> <duration> <min_deltas>`: subscribes to a sensor's
+/// telemetry pushes, which `handler_attach telemetry` hands on. The duration
+/// is in seconds, or in minutes and hours with `m` and `h`; the min deltas
+/// are json (a list, or an object with `lpp` as `req_telemetry` prints it) or
+/// `chan:type:delta,...`. Prints the answer as Python's `str()` of
+/// `meshcore_py`'s result (`None` without one), also with `-j`.
+pub async fn sub_telemetry(c: &mut Ctx<'_>) -> CmdResult {
+    let contact = with_contact!(c, 3);
+    let duration = telemetry_duration(c.arg(2)?)?;
+    let deltas = min_deltas_arg(c.arg(3)?)?;
+    // meshcore_py's req_subscribe_sync from here on
+    let encoded = match deltas {
+        MinDeltasArg::Items(items) => {
+            let mut py_len = 0;
+            let mut encoded = Vec::new();
+            for item in &items {
+                let (len, bytes) = encode_min_delta(item).map_err(CmdError::Failed)?;
+                py_len += len;
+                encoded.extend(bytes);
+            }
+            // meshcore_py counts its own encoding, the library its own
+            if !(3..=14).contains(&py_len) || !(3..=14).contains(&encoded.len()) {
+                return Err(CmdError::Failed(
+                    "min_deltas must be 3 to 14 bytes".to_string(),
+                ));
+            }
+            encoded
+        }
+        // what bytes() makes of it, once its length passes
+        MinDeltasArg::Other(value) => {
+            let len = match &value {
+                Value::String(s) => s.chars().count(),
+                Value::Object(map) => map.len(),
+                other => {
+                    return Err(CmdError::Failed(format!(
+                        "object of type '{}' has no len()",
+                        PyValue::from_json(other).type_name()
+                    )));
+                }
+            };
+            if !(3..=14).contains(&len) {
+                return Err(CmdError::Failed(
+                    "min_deltas must be 3 to 14 bytes".to_string(),
+                ));
+            }
+            telemetry_duration_u16(duration)?;
+            return Err(CmdError::Failed(if value.is_string() {
+                "string argument without an encoding".to_string()
+            } else {
+                "'str' object cannot be interpreted as an integer".to_string()
+            }));
+        }
+    };
+    let duration = telemetry_duration_u16(duration)?;
+    let options = c.app.request_options(&contact.public_key);
+    match c
+        .app
+        .mc
+        .telemetry_subscribe(&contact.public_key, duration, &encoded, None, options)
+        .await
+    {
+        Ok(subscription) => {
+            let push_tag = subscription.push_tag.map_or_else(String::new, |tag| {
+                format!(", 'push_tag': {}", crate::util::json::py_repr_bytes(&tag))
+            });
+            let text = format!(
+                "{{'expiry_secs': {}, 'scope': {}{push_tag}}}",
+                subscription.expiry_secs,
+                crate::util::json::py_repr_str(&subscription.scope)
+            );
+            c.line(&text);
+        }
+        Err(meshcore::Error::InvalidArgument(e)) => return Err(CmdError::Failed(e)),
+        // no answer, or the request could not be sent
+        Err(_) => c.line("None"),
+    }
+    Ok(3)
+}
+
+/// `unsub_telemetry <ct>`: ends a subscription to a sensor's pushes. The
+/// reference waits for the answer as long as the device suggests, the
+/// contact's timeout aside.
+pub async fn unsub_telemetry(c: &mut Ctx<'_>) -> CmdResult {
+    let contact = with_contact!(c);
+    let answered = c
+        .app
+        .mc
+        .req_unsubscribe_sync(&contact.public_key, meshcore::RequestOptions::default())
+        .await
+        .is_ok();
+    c.line(if answered { "OK" } else { "ERROR" });
+    Ok(1)
+}
+
+/// The duration of `sub_telemetry` in seconds: `int()` of the word, times
+/// 60 or 3600 with `m` or `h`. A number beyond 64 bits only fails where
+/// Python packs it for the device.
+fn telemetry_duration(text: &str) -> Result<i128, CmdError> {
+    let (number, factor) = if let Some(number) = text.strip_suffix('m') {
+        (number, 60)
+    } else if let Some(number) = text.strip_suffix('h') {
+        (number, 3600)
+    } else {
+        (text, 1)
+    };
+    match crate::util::py::int(number, 10) {
+        Ok(n) => Ok(i128::from(n) * factor),
+        Err(e) if e == TOO_BIG => Ok(if crate::util::py::strip(number).starts_with('-') {
+            i128::MIN
+        } else {
+            i128::MAX
+        }),
+        Err(e) => Err(CmdError::Failed(e)),
+    }
+}
+
+/// The duration as `meshcore_py` packs it (`to_bytes(2, "little")`).
+fn telemetry_duration_u16(duration: i128) -> Result<u16, CmdError> {
+    if duration < 0 {
+        return Err(CmdError::Failed(
+            "can't convert negative int to unsigned".to_string(),
+        ));
+    }
+    u16::try_from(duration).map_err(|_| CmdError::Failed(TOO_BIG.to_string()))
+}
+
+/// `int()`'s message for a number this port does not hold, which Python
+/// gives where it packs such a number.
+const TOO_BIG: &str = "int too big to convert";
+
+/// A value of a min delta as Python holds it: from `int()` and `float()` in
+/// the compact form, any json value otherwise.
+#[derive(Debug, Clone, PartialEq)]
+enum PyValue {
+    /// An integer; one beyond 64 bits is held as `i64::MAX`, too large for
+    /// anything here as well.
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    None,
+    List,
+    Dict,
+}
+
+impl PyValue {
+    fn from_json(value: &Value) -> Self {
+        match value {
+            Value::Null => Self::None,
+            Value::Bool(b) => Self::Bool(*b),
+            Value::Number(n) => match (n.as_i64(), n.as_f64()) {
+                (Some(i), _) => Self::Int(i),
+                (None, _) if n.is_u64() => Self::Int(i64::MAX),
+                (None, f) => Self::Float(f.unwrap_or(f64::NAN)),
+            },
+            Value::String(s) => Self::Str(s.clone()),
+            Value::Array(_) => Self::List,
+            Value::Object(_) => Self::Dict,
+        }
+    }
+
+    /// Python's name of the type.
+    const fn type_name(&self) -> &'static str {
+        match self {
+            Self::Int(_) => "int",
+            Self::Float(_) => "float",
+            Self::Bool(_) => "bool",
+            Self::Str(_) => "str",
+            Self::None => "NoneType",
+            Self::List => "list",
+            Self::Dict => "dict",
+        }
+    }
+
+    /// The number of an int, float or bool.
+    #[allow(clippy::cast_precision_loss)]
+    fn number(&self) -> Option<f64> {
+        match self {
+            Self::Int(i) => Some(*i as f64),
+            Self::Float(f) => Some(*f),
+            Self::Bool(b) => Some(f64::from(u8::from(*b))),
+            _ => None,
+        }
+    }
+
+    /// The byte `bytes([value])` (`which` is "bytes") or `bytearray([value])`
+    /// ("byte") takes it as.
+    fn byte(&self, which: &str) -> Result<u8, String> {
+        match self {
+            Self::Int(i) => {
+                u8::try_from(*i).map_err(|_| format!("{which} must be in range(0, 256)"))
+            }
+            Self::Bool(b) => Ok(u8::from(*b)),
+            other => Err(format!(
+                "'{}' object cannot be interpreted as an integer",
+                other.type_name()
+            )),
+        }
+    }
+}
+
+/// One min delta as `meshcore_py` finds it in the list: what `d["channel"]`,
+/// `d["type"]` and `d["value"]` give (`None`: the key is missing), or an
+/// item that is no dict.
+enum DeltaItem {
+    Fields {
+        channel: Option<PyValue>,
+        kind: Option<PyValue>,
+        value: Option<PyValue>,
+    },
+    Other(PyValue),
+}
+
+impl DeltaItem {
+    fn from_json(value: &Value) -> Self {
+        match value {
+            Value::Object(map) => Self::Fields {
+                channel: map.get("channel").map(PyValue::from_json),
+                kind: map.get("type").map(PyValue::from_json),
+                value: map.get("value").map(PyValue::from_json),
+            },
+            other => Self::Other(PyValue::from_json(other)),
+        }
+    }
+}
+
+/// The min deltas of `sub_telemetry` as `meshcore_py` gets them.
+enum MinDeltasArg {
+    /// A list of deltas: the compact form, or a json list.
+    Items(Vec<DeltaItem>),
+    /// What a json object holds under `lpp`, when it is no list.
+    Other(Value),
+}
+
+/// Reads the min deltas like the reference: json when the word starts with
+/// `[` or `{`, else `chan:type:delta` items separated by commas.
+fn min_deltas_arg(text: &str) -> Result<MinDeltasArg, CmdError> {
+    if text.starts_with('[') || text.starts_with('{') {
+        let value = match crate::util::json::py_loads(text).map_err(CmdError::Failed)? {
+            Value::Object(mut map) => map.remove("lpp").ok_or_else(|| {
+                CmdError::Failed("min_deltas as a dict should have an lpp key".to_string())
+            })?,
+            other => other,
+        };
+        return Ok(match value {
+            Value::Array(items) => {
+                MinDeltasArg::Items(items.iter().map(DeltaItem::from_json).collect())
+            }
+            other => MinDeltasArg::Other(other),
+        });
+    }
+    let mut items = Vec::new();
+    for delta in text.split(',') {
+        let fields: Vec<&str> = delta.split(':').collect();
+        if fields.len() < 3 {
+            return Err(CmdError::Failed(format!(
+                "incorrect encoding for min_delta: {delta}"
+            )));
+        }
+        // a type that is no number is a name
+        let kind = match crate::util::py::int(fields[1], 10) {
+            Ok(code) => PyValue::Int(code),
+            Err(e) if e == TOO_BIG => PyValue::Int(i64::MAX),
+            Err(_) => PyValue::Str(fields[1].to_string()),
+        };
+        let channel = match crate::util::py::int(fields[0], 10) {
+            Ok(channel) => PyValue::Int(channel),
+            Err(e) if e == TOO_BIG => PyValue::Int(i64::MAX),
+            Err(e) => return Err(CmdError::Failed(e)),
+        };
+        let value = PyValue::Float(crate::util::py::float(fields[2]).map_err(CmdError::Failed)?);
+        items.push(DeltaItem::Fields {
+            channel: Some(channel),
+            kind: Some(kind),
+            value: Some(value),
+        });
+    }
+    Ok(MinDeltasArg::Items(items))
+}
+
+/// A type in pycayennelpp, which `meshcore_py` encodes min deltas with.
+enum PyLayout {
+    /// Size in bytes, scale and sign of a type of one value.
+    One(usize, i64, bool),
+    /// A type of three values.
+    Three,
+}
+
+/// The pycayennelpp layout of the type `code` (`None`: an unknown type).
+#[allow(clippy::match_same_arms)]
+const fn pycayenne_layout(code: i64) -> Option<PyLayout> {
+    Some(match code {
+        0 | 1 | 102 | 120 | 142 => PyLayout::One(1, 1, false),
+        2 | 3 => PyLayout::One(2, 100, true),
+        100 | 118 | 133 => PyLayout::One(4, 1, false),
+        101 | 125 | 128 | 132 => PyLayout::One(2, 1, false),
+        103 => PyLayout::One(2, 10, true),
+        104 => PyLayout::One(1, 2, false),
+        115 => PyLayout::One(2, 10, false),
+        116 => PyLayout::One(2, 100, false),
+        117 => PyLayout::One(2, 1000, false),
+        121 => PyLayout::One(2, 1, true),
+        122 => PyLayout::One(3, 1000, true),
+        130 | 131 => PyLayout::One(4, 1000, false),
+        113 | 134 | 135 | 136 => PyLayout::Three,
+        _ => return None,
+    })
+}
+
+/// Encodes one min delta: `meshcore_py`'s checks and pycayennelpp's in the
+/// order they come, then the library's encoding in the sensor's layout.
+/// Returns the length in `meshcore_py`'s encoding and the library's bytes,
+/// or Python's message (the library's reason where only it refuses).
+fn encode_min_delta(item: &DeltaItem) -> Result<(usize, Vec<u8>), String> {
+    let (channel, kind, value) = match item {
+        DeltaItem::Fields {
+            channel,
+            kind,
+            value,
+        } => (
+            channel.as_ref().ok_or("'channel'")?,
+            kind.as_ref().ok_or("'type'")?,
+            value.as_ref().ok_or("'value'")?,
+        ),
+        DeltaItem::Other(PyValue::List) => {
+            return Err("list indices must be integers or slices, not str".to_string());
+        }
+        DeltaItem::Other(PyValue::Str(_)) => {
+            return Err("string indices must be integers, not 'str'".to_string());
+        }
+        DeltaItem::Other(other) => {
+            return Err(format!(
+                "'{}' object is not subscriptable",
+                other.type_name()
+            ));
+        }
+    };
+    let kind = match kind {
+        PyValue::Str(name) => match meshcore::LppType::from_name(name) {
+            Some(lpp_type) => PyValue::Int(i64::from(lpp_type.code())),
+            None => return Err(format!("Unknown lpp type {name}")),
+        },
+        other => other.clone(),
+    };
+    let library = |channel: u8, lpp_type: meshcore::LppType, value: f64| {
+        let delta = [meshcore::MinDelta::new(channel, lpp_type, value)];
+        meshcore::MinDeltas::from(&delta)
+            .encode()
+            .map_err(|e| match e {
+                meshcore::Error::InvalidArgument(reason) => reason,
+                other => other.to_string(),
+            })
+    };
+    // GPS: the least distance moved, in mm in 4 of 9 bytes
+    if matches!(kind, PyValue::Int(136)) || kind == PyValue::Float(136.0) {
+        let channel = channel.byte("bytes")?;
+        kind.byte("bytes")?;
+        let mm = match value {
+            PyValue::Int(_) | PyValue::Float(_) | PyValue::Bool(_) => {
+                let mm = value.number().unwrap_or_default() * 1000.0;
+                if mm.is_nan() {
+                    return Err("cannot convert float NaN to integer".to_string());
+                }
+                if mm.is_infinite() {
+                    return Err("cannot convert float infinity to integer".to_string());
+                }
+                let mm = mm.round_ties_even();
+                if mm < 0.0 {
+                    return Err("can't convert negative int to unsigned".to_string());
+                }
+                if mm > f64::from(u32::MAX) {
+                    return Err(TOO_BIG.to_string());
+                }
+                mm
+            }
+            PyValue::Str(_) | PyValue::List => {
+                return Err(format!(
+                    "type {} doesn't define __round__ method",
+                    value.type_name()
+                ));
+            }
+            PyValue::None | PyValue::Dict => {
+                return Err(format!(
+                    "unsupported operand type(s) for *: '{}' and 'int'",
+                    value.type_name()
+                ));
+            }
+        };
+        return Ok((11, library(channel, meshcore::LppType::Gps, mm / 1000.0)?));
+    }
+    // LppData(channel, type, value)
+    let code = match kind {
+        PyValue::Int(code) => code,
+        PyValue::Bool(b) => i64::from(b),
+        _ => return Err("Parameter (type_) must be an integer!".to_string()),
+    };
+    let Some(layout) = pycayenne_layout(code) else {
+        return Err("Invalid LPP data type!".to_string());
+    };
+    if *value == PyValue::None {
+        return Err("Empty value!".to_string());
+    }
+    let PyLayout::One(size, scale, signed) = layout else {
+        return Err("Invalid number of data values!".to_string());
+    };
+    if !signed {
+        match value.number() {
+            Some(v) if v < 0.0 => return Err("Invalid value, must be positive!".to_string()),
+            Some(_) => {}
+            None => {
+                return Err(format!(
+                    "'<' not supported between instances of '{}' and 'int'",
+                    value.type_name()
+                ));
+            }
+        }
+    }
+    let channel = channel.byte("byte")?;
+    // int(value * scale), which has to fit the type's bytes
+    let limit = 2f64.powi(8 * i32::try_from(size).unwrap_or(4));
+    #[allow(clippy::cast_precision_loss)]
+    let (steps, value) = match value {
+        PyValue::Int(_) | PyValue::Float(_) | PyValue::Bool(_) => {
+            let v = value.number().unwrap_or_default();
+            let steps = v * scale as f64;
+            if steps.is_nan() {
+                return Err("cannot convert float NaN to integer".to_string());
+            }
+            if steps.is_infinite() {
+                return Err("cannot convert float infinity to integer".to_string());
+            }
+            (steps.trunc(), v)
+        }
+        // a string repeated scale times, then read as a number
+        PyValue::Str(s) => {
+            let repeated = s.repeat(usize::try_from(scale).unwrap_or(1));
+            match crate::util::py::int(&repeated, 10) {
+                Ok(n) => (n as f64, n as f64 / scale as f64),
+                Err(e) if e == TOO_BIG => (f64::INFINITY, 0.0),
+                Err(_) => {
+                    let text: String = crate::util::json::py_repr_str(&repeated)
+                        .chars()
+                        .take(200)
+                        .collect();
+                    return Err(format!("invalid literal for int() with base 10: {text}"));
+                }
+            }
+        }
+        PyValue::List => {
+            return Err(
+                "int() argument must be a string, a bytes-like object or a real number, not 'list'"
+                    .to_string(),
+            );
+        }
+        PyValue::None | PyValue::Dict => {
+            return Err(format!(
+                "unsupported operand type(s) for *: '{}' and 'int'",
+                value.type_name()
+            ));
+        }
+    };
+    if steps >= limit {
+        return Err("Invalid data, exceed value range!".to_string());
+    }
+    let lpp_type = u8::try_from(code)
+        .ok()
+        .and_then(meshcore::LppType::from_code)
+        .ok_or("Invalid LPP data type!")?;
+    Ok((2 + size, library(channel, lpp_type, value)?))
+}
+
 /// `req_status <ct>`.
 pub async fn req_status(c: &mut Ctx<'_>) -> CmdResult {
     let contact = with_contact!(c);
@@ -934,6 +1405,168 @@ mod tests {
         assert!(
             matches!(mma_seconds("99999999999h").and_then(mma_span), Err(CmdError::Failed(m)) if m == "int too big to convert")
         );
+    }
+
+    #[test]
+    fn telemetry_durations() {
+        assert_eq!(telemetry_duration("90").ok(), Some(90));
+        assert_eq!(telemetry_duration("10m").ok(), Some(600));
+        assert_eq!(telemetry_duration("2h").ok(), Some(7200));
+        assert_eq!(telemetry_duration(" 3 ").ok(), Some(3));
+        let failed = |text: &str| match telemetry_duration(text) {
+            Err(CmdError::Failed(m)) => m,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(failed("m"), "invalid literal for int() with base 10: ''");
+        assert_eq!(
+            failed("1.5h"),
+            "invalid literal for int() with base 10: '1.5'"
+        );
+        assert_eq!(
+            failed("10mm"),
+            "invalid literal for int() with base 10: '10m'"
+        );
+        // beyond 64 bits it fails only when packed, like Python's
+        assert_eq!(
+            telemetry_duration("99999999999999999999").ok(),
+            Some(i128::MAX)
+        );
+        assert_eq!(
+            telemetry_duration("-99999999999999999999m").ok(),
+            Some(i128::MIN)
+        );
+        let packed = |d: i128| match telemetry_duration_u16(d) {
+            Ok(d) => d.to_string(),
+            Err(CmdError::Failed(m)) => m,
+            Err(other) => panic!("{other:?}"),
+        };
+        assert_eq!(packed(65535), "65535");
+        assert_eq!(packed(65536), "int too big to convert");
+        assert_eq!(packed(-1), "can't convert negative int to unsigned");
+    }
+
+    /// The bytes of the min deltas, or the message the reference gives.
+    fn min_deltas(text: &str) -> Result<(usize, Vec<u8>), String> {
+        let items = match min_deltas_arg(text) {
+            Ok(MinDeltasArg::Items(items)) => items,
+            Ok(MinDeltasArg::Other(value)) => return Err(format!("other: {value}")),
+            Err(CmdError::Failed(m)) => return Err(m),
+            Err(other) => panic!("{other:?}"),
+        };
+        let mut out = (0, Vec::new());
+        for item in &items {
+            let (len, bytes) = encode_min_delta(item)?;
+            out.0 += len;
+            out.1.extend(bytes);
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn min_deltas_in_both_forms() {
+        // the sensor's layout: voltage 2 bytes of 0.01 V, temperature 0.1 °C
+        assert_eq!(
+            min_deltas("1:voltage:0.1,1:temperature:0.5"),
+            Ok((8, vec![1, 116, 0, 10, 1, 103, 0, 5]))
+        );
+        assert_eq!(min_deltas("1:116:0.1"), Ok((4, vec![1, 116, 0, 10])));
+        // GPS: the least distance moved in mm, in 4 of 9 bytes
+        assert_eq!(
+            min_deltas("2:gps:25"),
+            Ok((11, vec![2, 136, 0, 0, 0x61, 0xa8, 0, 0, 0, 0, 0]))
+        );
+        // json, as req_telemetry prints it or as a list
+        let json = r#"{"name": "s", "lpp": [{"channel": 1, "type": "voltage", "value": 0.1}]}"#;
+        assert_eq!(min_deltas(json), Ok((4, vec![1, 116, 0, 10])));
+        assert_eq!(
+            min_deltas(r#"[{"channel": true, "type": 116, "value": 1}]"#),
+            Ok((4, vec![1, 116, 0, 100]))
+        );
+        assert_eq!(
+            min_deltas(r#"{"lpp": "abc"}"#),
+            Err(r#"other: "abc""#.to_string())
+        );
+    }
+
+    #[test]
+    fn min_deltas_fail_like_the_reference() {
+        let cases = [
+            ("1:voltage", "incorrect encoding for min_delta: 1:voltage"),
+            ("", "incorrect encoding for min_delta: "),
+            ("x:voltage:1", "invalid literal for int() with base 10: 'x'"),
+            ("1:voltage:x", "could not convert string to float: 'x'"),
+            ("1:volt:1", "Unknown lpp type volt"),
+            ("1:999:1", "Invalid LPP data type!"),
+            ("1:99999999999999999999:1", "Invalid LPP data type!"),
+            ("1:113:1", "Invalid number of data values!"),
+            ("1:voltage:-1", "Invalid value, must be positive!"),
+            ("300:voltage:1", "byte must be in range(0, 256)"),
+            ("-1:gps:1", "bytes must be in range(0, 256)"),
+            ("1:voltage:700", "Invalid data, exceed value range!"),
+            ("1:humidity:200", "Invalid data, exceed value range!"),
+            ("1:gps:-1", "can't convert negative int to unsigned"),
+            ("1:gps:5000000", "int too big to convert"),
+            ("1:gps:nan", "cannot convert float NaN to integer"),
+            (
+                "1:temperature:-inf",
+                "cannot convert float infinity to integer",
+            ),
+            ("1:voltage:nan", "cannot convert float NaN to integer"),
+            (r#"{"a": 1}"#, "min_deltas as a dict should have an lpp key"),
+            (r#"[{"type": "voltage", "value": 1}]"#, "'channel'"),
+            (r#"[{"channel": 1, "value": 1}]"#, "'type'"),
+            (r#"[{"channel": 1, "type": 116}]"#, "'value'"),
+            ("[5]", "'int' object is not subscriptable"),
+            ("[[1]]", "list indices must be integers or slices, not str"),
+            (r#"["x"]"#, "string indices must be integers, not 'str'"),
+            ("[null]", "'NoneType' object is not subscriptable"),
+            (
+                r#"[{"channel": 1.0, "type": 116, "value": 1}]"#,
+                "'float' object cannot be interpreted as an integer",
+            ),
+            (
+                r#"[{"channel": 1, "type": 116.0, "value": 1}]"#,
+                "Parameter (type_) must be an integer!",
+            ),
+            (
+                r#"[{"channel": 1, "type": 136.0, "value": 1}]"#,
+                "'float' object cannot be interpreted as an integer",
+            ),
+            (
+                r#"[{"channel": 1, "type": 116, "value": null}]"#,
+                "Empty value!",
+            ),
+            (
+                r#"[{"channel": 1, "type": 116, "value": "1"}]"#,
+                "'<' not supported between instances of 'str' and 'int'",
+            ),
+            (
+                r#"[{"channel": 1, "type": 103, "value": "x"}]"#,
+                "invalid literal for int() with base 10: 'xxxxxxxxxx'",
+            ),
+            (
+                r#"[{"channel": 1, "type": 103, "value": [1]}]"#,
+                "int() argument must be a string, a bytes-like object or a real number, not 'list'",
+            ),
+            (
+                r#"[{"channel": 1, "type": "gps", "value": "x"}]"#,
+                "type str doesn't define __round__ method",
+            ),
+            (
+                r#"[{"channel": 1, "type": "gps", "value": {}}]"#,
+                "unsupported operand type(s) for *: 'dict' and 'int'",
+            ),
+            ("[1", "Expecting ',' delimiter: line 1 column 3 (char 2)"),
+        ];
+        for (text, message) in cases {
+            assert_eq!(
+                min_deltas(text).map(|_| ()),
+                Err(message.to_string()),
+                "{text}"
+            );
+        }
+        // the library refuses where only its layout cannot hold the value
+        assert!(min_deltas("1:temperature:4000").is_err());
     }
 
     #[test]

@@ -22,7 +22,7 @@ use crate::output;
 const QUEUE_SIZE: usize = 100;
 
 /// Event streams a handler can attach to.
-pub const KINDS: [&str; 3] = ["rxlog", "msgs", "chan_data"];
+pub const KINDS: [&str; 4] = ["rxlog", "msgs", "chan_data", "telemetry"];
 
 /// One attached process.
 struct Handler {
