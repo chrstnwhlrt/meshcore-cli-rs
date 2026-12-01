@@ -41,7 +41,7 @@ pub fn command_usage() -> String {
     -d <name>       : filter meshcore devices with name or address
     -P              : pairs with the device (asks for its PIN)
     -f              : connects to the first device found on retry
-    -t <hostname>   : connects via tcp/ip
+    -t <host>[:port]: connects via tcp/ip
     -p <port>       : specifies tcp port (default 5000)
     -s <port>[:opts]: use serial port <port>
                         opts are comma separated options

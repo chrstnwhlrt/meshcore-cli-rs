@@ -215,8 +215,18 @@ async fn parse_options(argv: &[String]) -> Result<Options, ExitCode> {
                 o.target.serial_port = Some(spec.port);
             }
             'b' => o.target.baudrate = int_option(&value)?,
-            't' => o.target.hostname = Some(value),
-            'p' => o.target.port = int_option(&value)?,
+            // host:port with exactly one colon, so an IPv6 address stays whole
+            't' => match value.split_once(':') {
+                Some((host, port)) if !port.contains(':') => {
+                    o.target.hostname = Some(host.to_string());
+                    o.target.port_text = Some(port.to_string());
+                }
+                _ => o.target.hostname = Some(value),
+            },
+            'p' => {
+                o.target.port = int_option(&value)?;
+                o.target.port_text = None;
+            }
             'j' => {
                 o.json = true;
                 o.settings.json_msgs = true;

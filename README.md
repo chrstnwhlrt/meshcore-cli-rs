@@ -16,7 +16,7 @@ It is a port of [meshcore-cli](https://github.com/meshcore-dev/meshcore-cli), th
 
 ## Status
 
-The port follows meshcore-cli 1.6.12 (commit `f93eb07` from 2026-12-01), with meshcore_py 2.3.22 as the reference for the protocol.
+The port follows meshcore-cli 1.6.13 (commit `9069c07` from 2026-12-01), with meshcore_py 2.3.22 as the reference for the protocol.
 
 Devices are reached over a serial port (USB), TCP or BLE. BLE goes through BlueZ and is available on Linux only (feature `ble`, on by default); on other systems the BLE options are accepted and ignored.
 
@@ -67,7 +67,7 @@ meshcore-cli-rs <args> <commands>
 | `-T <seconds>` | BLE scan time (default 2) |
 | `-s <port>[:opts]` | serial port, e.g. `/dev/ttyUSB0`; options are comma separated: `baud=`, `dtr=`, `rts=` |
 | `-b <baudrate>` | baud rate (default 115200) |
-| `-t <hostname>` | connect over TCP |
+| `-t <host>[:port]` | connect over TCP; a port after the colon counts like `-p` |
 | `-p <port>` | TCP port (default 5000) |
 | `-l` | list BLE devices and serial ports and exit |
 | `-S` | choose a BLE device or serial port from a list |
@@ -228,8 +228,9 @@ Behaves differently on purpose:
 - `get max_attempts` exists next to `set max_attempts`.
 - A contact timeout of `nan` or `inf` (`contact_timeout`, `set timeout`) shows as `null` in JSON (`contact_info`, `timers`); the reference writes `NaN` and `Infinity` there, which JSON does not have.
 - Whole numbers beyond 64 bits are refused with "int too big to convert". Python reads them and fails only when it packs them for the device, partly with another message, or takes them as they are, for example as a retry count.
+- There is no search for companions on the network over mDNS, which the reference does with zeroconf since 1.6.13: `-l` and `-S` list no TCP devices, and `-t` with a name it cannot connect to reports the error instead of looking the name up over mDNS.
 - `-D` keeps debug logging with `-j` and `-q`; the reference switches back to errors only once it is connected.
-- Wrong options, failed connections (in repeater mode also one that breaks later) and init scripts that cannot be read end with exit code 1 and the message of the reference; the reference ends with 0, after a failed connection or script also with a Python traceback. Output that cannot be written, on a full disk or into a pipe nobody reads any more, ends the commands with exit code 1 as well; the reference ends them with 120.
+- Wrong options, failed connections (in repeater mode also one that breaks later) and init scripts that cannot be read end with exit code 1 and the message of the reference; the reference ends with 0, after a failed serial connection or script also with a Python traceback. Output that cannot be written, on a full disk or into a pipe nobody reads any more, ends the commands with exit code 1 as well; the reference ends them with 120.
 - Local time uses the zone the C library of the reference reads from `TZ`, a file first, also under `posix/` or with `./` in its path. A zone name in another case, or one that exists only outside `/usr/share/zoneinfo` while `TZDIR` is unset (as on NixOS), is still found, where glibc uses UTC. The leap seconds of `right/` zones are not counted, and a POSIX rule with an offset beyond 24 hours gives UTC; glibc takes 24 hours there.
 - A command line argument that is not UTF-8 is refused before anything runs. The reference takes it, and commands that send it fail. Such a line in chat mode or the repeater console is reported and skipped; the reference reads it as text it cannot send.
 - When the program ends, handlers get the events still queued for them and half a second to finish, and what they print then is shown. The reference kills them at once, so events they have not processed yet are lost.

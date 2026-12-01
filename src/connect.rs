@@ -21,6 +21,9 @@ pub struct Target {
     pub hostname: Option<String>,
     /// TCP port (`-p`), checked when connecting.
     pub port: i64,
+    /// TCP port as the text after the colon of `-t host:port`, which the
+    /// reference passes on as a string; `-p` replaces it.
+    pub port_text: Option<String>,
     /// Serial port (`-s`).
     pub serial_port: Option<String>,
     /// Baud rate (`-b`), checked when connecting like pyserial does.
@@ -385,12 +388,13 @@ pub async fn select_device(timeout: f64, repeater_mode: bool) -> Option<Selectio
 /// Connects over TCP, serial or BLE (in this order of preference).
 pub async fn connect(target: &Target) -> Option<MeshCore> {
     if let Some(host) = &target.hostname {
-        let Ok(port) = u16::try_from(target.port) else {
-            // the OverflowError of Python's socket, which the reference prints
-            output::println("Error: connect(): port must be 0-65535.");
-            return None;
+        return match tcp_port(host, target.port, target.port_text.as_deref()) {
+            Ok(port) => connect_tcp(host, port).await,
+            Err(e) => {
+                output::println(&format!("{TCP_FAILED}{e}"));
+                None
+            }
         };
-        return connect_tcp(host, port).await;
     }
     if let Some(port) = &target.serial_port {
         let Some(baud_rate) = serial_baudrate(target.baudrate) else {
@@ -428,16 +432,102 @@ pub async fn connect(target: &Target) -> Option<MeshCore> {
     connect_ble(target).await
 }
 
+/// How the reference reports a TCP connection that fails, followed by the
+/// exception.
+const TCP_FAILED: &str = "Could not connect via TCP err:";
+
+/// The `OverflowError` of Python's socket for a port beyond 16 bits.
+const PORT_RANGE: &str = "connect(): port must be 0-65535.";
+
+/// The `socket.gaierror` of a port glibc does not know.
+const NO_SERVICE: &str = "[Errno -8] Servname not supported for ai_socktype";
+
+/// The TCP port as asyncio and glibc read it in the reference. For an IP
+/// address asyncio takes the port itself, with `int()` for a text (empty
+/// is 0), and a port beyond 16 bits fails. For a host name glibc's
+/// `getaddrinfo` gets it as text (a number from `-p` too): a number with
+/// `strtoul`, cut to 16 bits, else a name from the services database.
+fn tcp_port(host: &str, number: i64, text: Option<&str>) -> Result<u16, String> {
+    let address = host.parse::<std::net::IpAddr>().is_ok();
+    match text {
+        None if address => u16::try_from(number).map_err(|_| PORT_RANGE.to_string()),
+        None => service_port(&number.to_string()),
+        Some("") if address => Ok(0),
+        Some(text) if address => match crate::util::py::int(text, 10) {
+            Ok(number) => u16::try_from(number).map_err(|_| PORT_RANGE.to_string()),
+            Err(e) if !e.starts_with("invalid literal") => Err(PORT_RANGE.to_string()),
+            Err(_) => named_service(text),
+        },
+        Some(text) => service_port(text),
+    }
+}
+
+/// A port given to glibc's `getaddrinfo` as text: `strtoul` of all of it,
+/// kept as an `int` (a negative one is looked up as a name) and cut to 16
+/// bits, or a name from the services database.
+fn service_port(text: &str) -> Result<u16, String> {
+    match numeric_service(text) {
+        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        Some(number) if number >= 0 => Ok(number as u16),
+        _ => named_service(text),
+    }
+}
+
+/// glibc's `strtoul(text, &end, 10)` as an `int` when it reads all of the
+/// text: blanks first, a sign, digits; a number beyond 64 bits gives
+/// `ULONG_MAX`. Empty text is 0.
+fn numeric_service(text: &str) -> Option<i32> {
+    if text.is_empty() {
+        return Some(0);
+    }
+    let rest = text.trim_start_matches([' ', '\t', '\n', '\u{b}', '\u{c}', '\r']);
+    let (negative, digits) = match rest.as_bytes().first() {
+        Some(b'-') => (true, &rest[1..]),
+        Some(b'+') => (false, &rest[1..]),
+        _ => (false, rest),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let value = digits
+        .parse::<u64>()
+        .map_or(u64::MAX, |v| if negative { v.wrapping_neg() } else { v });
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    Some(value as u32 as i32)
+}
+
+/// A TCP port by its name in `/etc/services`, as glibc's `getservbyname`
+/// finds it.
+fn named_service(name: &str) -> Result<u16, String> {
+    let services = std::fs::read_to_string("/etc/services").unwrap_or_default();
+    for line in services.lines() {
+        let line = line.split('#').next().unwrap_or_default();
+        let mut words = line.split_whitespace();
+        let (Some(service), Some(port)) = (words.next(), words.next()) else {
+            continue;
+        };
+        let Some((port, "tcp")) = port.split_once('/') else {
+            continue;
+        };
+        if (service == name || words.any(|alias| alias == name))
+            && let Ok(port) = port.parse::<u16>()
+        {
+            return Ok(port);
+        }
+    }
+    Err(NO_SERVICE.to_string())
+}
+
 /// Connects over TCP like asyncio's `create_connection` in the reference:
 /// the host is looked up and its addresses are tried in turn, and a failure
-/// is printed in Python's words. A node that does not answer once the
-/// connection stands is given up at once, as `meshcore_py` does.
+/// is printed the way the reference reports it. A node that does not answer
+/// once the connection stands is given up at once, as `meshcore_py` does.
 async fn connect_tcp(host: &str, port: u16) -> Option<MeshCore> {
     let addresses: Vec<std::net::SocketAddr> =
         match tokio::net::lookup_host((host.to_string(), port)).await {
             Ok(addresses) => addresses.collect(),
             Err(e) => {
-                output::println(&format!("Error: {}", lookup_error(&e)));
+                output::println(&format!("{TCP_FAILED}{}", lookup_error(&e)));
                 return None;
             }
         };
@@ -460,7 +550,7 @@ async fn connect_tcp(host: &str, port: u16) -> Option<MeshCore> {
         [first, rest @ ..] if rest.iter().all(|e| e == first) => first.clone(),
         all => format!("Multiple exceptions: {}", all.join(", ")),
     };
-    output::println(&format!("Error: {message}"));
+    output::println(&format!("{TCP_FAILED}{message}"));
     None
 }
 
@@ -774,6 +864,55 @@ mod tests {
 #[cfg(test)]
 mod port_tests {
     use super::*;
+
+    #[test]
+    fn tcp_ports_like_asyncio_and_glibc() {
+        let port = |host: &str, number: i64, text: Option<&str>| match tcp_port(host, number, text)
+        {
+            Ok(port) => port.to_string(),
+            Err(e) => e,
+        };
+        // what Python 3.14 with glibc gives (connect call or error)
+        assert_eq!(port("127.0.0.1", 5000, None), "5000");
+        assert_eq!(port("127.0.0.1", 99_999, None), PORT_RANGE);
+        assert_eq!(port("127.0.0.1", -1, None), PORT_RANGE);
+        assert_eq!(port("localhost", 99_999, None), "34463");
+        assert_eq!(port("localhost", -1, None), NO_SERVICE);
+        assert_eq!(port("127.0.0.1", 0, Some("")), "0");
+        assert_eq!(port("127.0.0.1", 0, Some(" 5260")), "5260");
+        assert_eq!(port("127.0.0.1", 0, Some("5_260")), "5260");
+        assert_eq!(
+            port("127.0.0.1", 0, Some("\u{665}\u{662}\u{666}\u{660}")),
+            "5260"
+        );
+        assert_eq!(port("127.0.0.1", 0, Some("65536")), PORT_RANGE);
+        assert_eq!(port("127.0.0.1", 0, Some("-5")), PORT_RANGE);
+        assert_eq!(
+            port("127.0.0.1", 0, Some("99999999999999999999")),
+            PORT_RANGE
+        );
+        assert_eq!(port("127.0.0.1", 0, Some("abc")), NO_SERVICE);
+        assert_eq!(port("localhost", 0, Some("")), "0");
+        assert_eq!(port("localhost", 0, Some(" 5260")), "5260");
+        assert_eq!(port("localhost", 0, Some("+5260")), "5260");
+        assert_eq!(port("localhost", 0, Some("-0")), "0");
+        assert_eq!(port("localhost", 0, Some("65536")), "0");
+        assert_eq!(port("localhost", 0, Some("99999")), "34463");
+        assert_eq!(port("localhost", 0, Some("4294967296")), "0");
+        assert_eq!(port("localhost", 0, Some("4294967295")), NO_SERVICE);
+        for text in ["-1", "5260 ", "5_260", "\u{665}", "0x10", " ", "+", "abc"] {
+            assert_eq!(port("localhost", 0, Some(text)), NO_SERVICE, "{text:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn service_names_from_the_database() {
+        if std::fs::read_to_string("/etc/services").is_ok_and(|s| s.contains("\nssh ")) {
+            assert_eq!(tcp_port("localhost", 0, Some("ssh")), Ok(22));
+            assert_eq!(tcp_port("127.0.0.1", 0, Some("ssh")), Ok(22));
+        }
+    }
 
     #[test]
     fn sorts_ports_like_pyserial() {

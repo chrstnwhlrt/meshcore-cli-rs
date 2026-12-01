@@ -74,9 +74,14 @@ fn root_set() -> CompletionTree {
             "cad",
             "agc.reset.interval",
             "multi.acks",
-            "wifi.status",
             "wifi.ssid",
             "wifi.pwd",
+        ],
+    );
+    set.node("wifi.enabled", leaves(&["0", "1"]));
+    add_leaves(
+        &mut set,
+        &[
             "ui.show_clock",
             "ui.auto_off_delay",
             "ui.backlight_delay",
@@ -155,6 +160,7 @@ fn root_get() -> CompletionTree {
         "wifi.status",
         "wifi.ssid",
         "wifi.pwd",
+        "wifi.enabled",
         "ui.show_clock",
         "ui.auto_off_delay",
         "ui.backlight_delay",
