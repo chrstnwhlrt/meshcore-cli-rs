@@ -181,7 +181,7 @@ pub fn duration_from_secs(secs: f64) -> std::time::Duration {
     std::time::Duration::from_secs_f64(secs.min(MAX_WAIT_SECS))
 }
 
-/// Parses a time offset like `2d`, `5h`, `30m` (relative) or an absolute
+/// Parses an age like `2d`, `5h`, `30m`, `10s` (relative) or an absolute
 /// Unix timestamp, as used by the `apply_to` filters `u` and `a`.
 ///
 /// Returns the absolute timestamp the filter compares against.
@@ -191,23 +191,17 @@ pub fn duration_from_secs(secs: f64) -> std::time::Duration {
 /// `None` for an empty value (the reference's `IndexError`), otherwise the
 /// message of Python's `float()` or `int()`.
 pub fn parse_filter_time(value: &str, now: f64) -> Result<f64, Option<String>> {
-    let mut chars = value.chars();
-    let unit = chars.next_back().ok_or(None)?;
-    let number = chars.as_str();
-    let factor = match unit {
-        'd' => 86_400.0,
-        'h' => 3600.0,
-        'm' => 60.0,
+    let unit = value.chars().next_back().ok_or(None)?;
+    if matches!(unit, 's' | 'm' | 'h' | 'd') {
+        crate::util::py::parse_duration(value, 's')
+            .map(|age| now - age)
+            .map_err(Some)
+    } else {
         #[allow(clippy::cast_precision_loss)]
-        _ => {
-            return crate::util::py::int(value, 10)
-                .map(|v| v as f64)
-                .map_err(Some);
-        }
-    };
-    crate::util::py::float(number)
-        .map(|n| now - n * factor)
-        .map_err(Some)
+        crate::util::py::int(value, 10)
+            .map(|v| v as f64)
+            .map_err(Some)
+    }
 }
 
 #[cfg(test)]
@@ -254,6 +248,12 @@ mod tests {
             Err(Some("could not convert string to float: 'x'".to_string()))
         );
         assert_eq!(parse_filter_time("", 0.0), Err(None));
+        assert_eq!(parse_filter_time("90s", 1000.0), Ok(910.0));
+        // what is left without the unit, stripped
+        assert_eq!(
+            parse_filter_time(" m", 0.0),
+            Err(Some("could not convert string to float: ''".to_string()))
+        );
     }
 
     #[test]

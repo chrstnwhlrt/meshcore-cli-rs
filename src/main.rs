@@ -15,6 +15,7 @@ mod output;
 mod paths;
 mod repeater;
 mod signals;
+mod timers;
 mod util;
 
 use std::process::ExitCode;
@@ -73,6 +74,9 @@ async fn run_until_done(argv: Vec<String>) -> ExitCode {
     let session: Arc<OnceLock<Arc<App>>> = Arc::default();
     tokio::spawn(end_blocked(Arc::clone(&session)));
     let mut signal = None;
+    // timers are tasks of the commands' thread, as asyncio tasks are in the
+    // reference: they run while the commands wait, never next to them
+    let timers = tokio::task::LocalSet::new();
     let code = tokio::select! {
         // a signal that came while the program did not wait counts first
         biased;
@@ -80,8 +84,13 @@ async fn run_until_done(argv: Vec<String>) -> ExitCode {
             signal = Some(number);
             ExitCode::SUCCESS
         }
-        code = run(argv, &session) => code,
+        code = timers.run_until(run(argv, &session)) => code,
     };
+    // timers end with the commands, as asyncio.run cancels their tasks
+    if let Some(app) = session.get() {
+        app.timers.abort_all();
+    }
+    drop(timers);
     if signal == Some(signals::INTERRUPT) {
         // another signal ends the wait
         tokio::select! {
@@ -124,9 +133,10 @@ fn int_option(value: &str) -> Result<i64, ExitCode> {
     util::py::int(value, 10).map_err(|e| python_error(&e))
 }
 
-/// Reads an option value with `float()`, like the reference.
-fn float_option(value: &str) -> Result<f64, ExitCode> {
-    util::py::float(value).map_err(|e| python_error(&e))
+/// Reads a time option with the reference's `parse_duration()`: seconds,
+/// or with a unit `s`, `m`, `h` or `d`.
+fn duration_option(value: &str) -> Result<f64, ExitCode> {
+    util::py::parse_duration(value, 's').map_err(|e| python_error(&e))
 }
 
 /// Ends the program like the reference after an exception: `Error:` and
@@ -216,7 +226,7 @@ async fn parse_options(argv: &[String]) -> Result<Options, ExitCode> {
                 output::println(&help::usage());
                 return Err(ExitCode::SUCCESS);
             }
-            'T' => o.target.scan_timeout = float_option(&value)?,
+            'T' => o.target.scan_timeout = duration_option(&value)?,
             'v' => {
                 output::println(&help::version());
                 return Err(ExitCode::SUCCESS);

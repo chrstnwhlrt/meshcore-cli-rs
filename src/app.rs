@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use crate::handlers::Handlers;
 use crate::paths;
+use crate::timers::Timers;
 
 /// Converts a library value into the payload dict the reference prints.
 pub fn to_value<T: Serialize + ?Sized>(value: &T) -> Value {
@@ -314,6 +315,11 @@ pub struct App {
     state: Mutex<State>,
     /// Attached handler processes.
     pub handlers: Handlers,
+    /// Command lines repeated by `timer`.
+    pub timers: Timers,
+    /// Held while the chat runs a line and while a timer runs its line
+    /// (`CMD_LOCK`), so that the two take turns.
+    pub cmd_lock: tokio::sync::Mutex<()>,
     /// Incoming messages are displayed (`msgs_subscribe` or chat mode).
     pub msgs_subscribed: AtomicBool,
     /// Counts the messages the event task has shown, so that a command can
@@ -342,6 +348,8 @@ impl App {
             settings: Mutex::new(settings),
             state: Mutex::new(state),
             handlers: Handlers::default(),
+            timers: Timers::default(),
+            cmd_lock: tokio::sync::Mutex::new(()),
             msgs_subscribed: AtomicBool::new(false),
             messages_shown: tokio::sync::watch::Sender::new(0),
             has_cli_cmd: AtomicBool::new(false),

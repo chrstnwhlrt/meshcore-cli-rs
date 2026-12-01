@@ -16,7 +16,7 @@ It is a port of [meshcore-cli](https://github.com/meshcore-dev/meshcore-cli), th
 
 ## Status
 
-The port follows meshcore-cli 1.6.11 (commit `2456b11` from 2026-11-29), with meshcore_py 2.3.22 as the reference for the protocol.
+The port follows meshcore-cli 1.6.12 (commit `f93eb07` from 2026-12-01), with meshcore_py 2.3.22 as the reference for the protocol.
 
 Devices are reached over a serial port (USB), TCP or BLE. BLE goes through BlueZ and is available on Linux only (feature `ble`, on by default); on other systems the BLE options are accepted and ignored.
 
@@ -90,6 +90,8 @@ meshcore-cli-rs -t 192.168.1.20 -j get bat get radio
 
 `-h` lists all commands with their short forms. `?<cmd>` explains a command in more detail, `get help` and `set help` list the parameters.
 
+Times are seconds, also with a fraction, or carry a unit: `90`, `1.5m`, `2h`, `1d`. This holds for `sleep`, `trywait_msg`, `timer`, `contact_timeout` (`set timeout` at a contact), `sub_telemetry` and `-T`. `req_mma` reads a plain number as minutes, and in the `apply_to` filters `u` and `a` a time with a unit is an age (`u<2d`), a plain number a Unix time.
+
 Some examples:
 
 ```bash
@@ -138,11 +140,21 @@ Tab completes commands, contacts and parameters. The history is kept in `~/.conf
 meshcore-cli-rs -s /dev/ttyUSB0 handler_attach rxlog "jq -c .payload_typename" chat
 ```
 
-`telemetry` gets the readings a sensor pushes after `sub_telemetry <contact> <duration> <min deltas>`, which needs a login with read access. The duration is in seconds, or in minutes and hours with `m` and `h`. The min deltas are the least changes that make the sensor push, given as `channel:type:change` items separated by commas or as JSON like `req_telemetry` prints it. `unsub_telemetry <contact>` ends the subscription, and `?telemetry` explains more.
+`telemetry` gets the readings a sensor pushes after `sub_telemetry <contact> <duration> <min deltas>`, which needs a login with read access. The duration is a time like `3600` or `1h`. The min deltas are the least changes that make the sensor push, given as `channel:type:change` items separated by commas or as JSON like `req_telemetry` prints it. `unsub_telemetry <contact>` ends the subscription, and `?telemetry` explains more.
 
 ```bash
 meshcore-cli-rs -s /dev/ttyUSB0 login Sensor1 password handler_attach telemetry "jq -c .lpp" sub_telemetry Sensor1 1h 1:temperature:0.5,1:voltage:0.1 chat
 ```
+
+### Timers
+
+`timer <time> <line>` runs a chat line again and again, with the time in between, and prints the number of the new timer. The line needs quotes when it has more than one word; it may hold redirections, a pipeline or an `@alias`. `-c<contact>` runs it at a contact or channel (`-c~` at the node), `-s<scope>` in another flood scope and `-j` with JSON output. In chat mode at a contact, `timer` runs the line at that contact; in a channel it is sent as a message like any other text. `timers` lists the timers, `timer_cancel <n>` ends one.
+
+```bash
+meshcore-cli-rs -s /dev/ttyUSB0 timer 15m "rs Rep1" wk   # status of Rep1 every 15 minutes, until Enter
+```
+
+On the command line, timers only run while a command waits, so the commands end with `sleep <time>` or `wk`. In chat mode they run while the prompt waits for input, and a `sleep` or `wk` there holds them up until it returns. Leaving chat mode ends all timers.
 
 ### Repeater mode
 
@@ -202,17 +214,19 @@ Fixed in this port, where the reference fails or prints wrong data:
 - `add_contact` with a key that is not 32 bytes long reports the command format. The reference sends it, and the device reads the fields after the key into it.
 - After `reset_path` a contact reads `"out_path_hash_mode": -1` like one the device reports without a path; the reference keeps the old mode in its copy of the contact until the contacts are loaded again.
 - `lc` adds the distances (`d` in the format or the sort order) to its own output only. The reference also stores them in its contacts, so they show up in later JSON of the same run (`contact_info`, `lc -j`).
-- An `@alias` line with an unclosed quote is reported; the reference ends chat mode with a traceback.
+- A timer whose line cancels it (`timer 1h "timer_cancel 1"`) ends after that run. In the reference it keeps running without a number, and its line fails each time. A timer of NaN seconds never runs, as in the reference; there its task's error can also show up as a traceback when the program ends.
+- `trywait_msg nan` gives up at once. In the reference the event loop fails on the NaN timeout, and the program ends with "Error: cannot convert float NaN to integer".
 - A line of the `scopes` file that is not `<channel> <scope>` is reported as an error. The reference means to do that too, but its message is lost because logging is set up only after the file is read.
 - A `scopes` file, repeater mode script or region file that cannot be read or is not UTF-8, and a region file that cannot be written, are reported as an error. The reference fails with a Python error, for `scopes` at every start and for a region file that is not UTF-8 after it sent part of it.
 - A history file or `default_address` that cannot be read or written is left aside. With such a `default_address` the reference fails with a Python error at every start or after a BLE connection, and with such a history file prompt_toolkit shows errors instead of reading lines.
-- Typos and invisible non-breaking spaces in help texts and output are fixed, `?trace` gives 2 as the flag value of 4 byte hashes (the reference says 3), and the help lists all commands and parameters. It no longer offers `e` as short form of `card`, which the reference lists but does not know.
+- Typos and invisible non-breaking spaces in help texts and output are fixed, `?trace` gives 2 as the flag value of 4 byte hashes (the reference says 3), `?apply_to` and `?telemetry` name all the time units the reference takes, and the help lists all commands and parameters. It no longer offers `e` as short form of `card`, which the reference lists but does not know.
 
 Behaves differently on purpose:
 
 - A wrong password is reported at once ("Login failed"). meshcore_py waits for the timeout, because it only listens for a successful login.
 - `msgs_subscribe` and chat mode fetch all waiting messages and show them before the next command runs. meshcore_py fetches one and leaves the rest until the device announces new messages.
-- `sleep` and `trywait_msg` accept fractions of seconds, and `get max_attempts` exists next to `set max_attempts`.
+- `get max_attempts` exists next to `set max_attempts`.
+- A contact timeout of `nan` or `inf` (`contact_timeout`, `set timeout`) shows as `null` in JSON (`contact_info`, `timers`); the reference writes `NaN` and `Infinity` there, which JSON does not have.
 - Whole numbers beyond 64 bits are refused with "int too big to convert". Python reads them and fails only when it packs them for the device, partly with another message, or takes them as they are, for example as a retry count.
 - `-D` keeps debug logging with `-j` and `-q`; the reference switches back to errors only once it is connected.
 - Wrong options, failed connections (in repeater mode also one that breaks later) and init scripts that cannot be read end with exit code 1 and the message of the reference; the reference ends with 0, after a failed connection or script also with a Python traceback. Output that cannot be written, on a full disk or into a pipe nobody reads any more, ends the commands with exit code 1 as well; the reference ends them with 120.
@@ -222,7 +236,7 @@ Behaves differently on purpose:
 - A lost connection is logged ("connection lost: ..."), and commands fail at once after it; in the reference each one waits for its timeout.
 - `-l` prints "No ble device found" when no MeshCore device is in range. The reference prints it only when it sees no Bluetooth device at all.
 - A BLE device that another program on this computer is using is reported as in use after about 3 s. The reference tries to connect for 30 s, then scans for the device and reports that it cannot find it, since a connected device does not advertise. A device is also reported as in use when another program that is still running gets its notifications from a link that dropped; the reference connects and then gets each frame twice. BlueZ can also leave the notifications marked as on after a session failed, with nobody getting them. The device then counts as in use as well, until it is removed from BlueZ (`bluetoothctl remove <address>`) and paired again with `-P`, or until BlueZ restarts.
-- Device errors and timeouts read like `device error 6 (ERR_CODE_ILLEGAL_ARG)` or `timed out` instead of a Python object, and `handlers` and the JSON of `handler_attach` and `handler_detach` leave out internal Python objects.
+- Device errors and timeouts read like `device error 6 (ERR_CODE_ILLEGAL_ARG)` or `timed out` instead of a Python object, and `handlers`, `timers` and the JSON of `handler_attach`, `handler_detach`, `timer` and `timer_cancel` leave out internal Python objects.
 - When `upload_card` or `upload_contact` cannot reach the map, the error message is the one of the HTTP library ureq instead of the one of Python's requests.
 - Input the device cannot take whole is refused with the reason before anything is sent, also in chat mode: a text over 160 bytes (on a channel including the node name and ": "), a login password over 15 bytes, an empty message, node name or command to a node (`cmd`), a command on the device (`cli`, `:` in chat mode) under 2 or over 175 bytes (with its command code it fills the device's 176-byte frame), a NUL character in a text or name, a `:` in the name of a custom variable, a private key that is not 64 bytes long, a contact card under 98 bytes, a raw packet under 2 bytes, a trace without hops or with more than 64, a path, also of a trace, that is not a whole number of hops, a path over 63 hops or 64 bytes, a path hash mode above 2 (mode 3 is reserved), coordinates beyond 90 degrees latitude or 180 degrees longitude, radio settings outside 150 to 2500 MHz, 7 to 500 kHz, SF 5 to 12 and CR 5 to 8, a TX power above the device's maximum and a BLE PIN other than 0 or 100000 to 999999. The reference sends it, and the device rejects it (a too long direct message with ERR_CODE_TABLE_FULL, coordinates, radio settings, TX power, PIN and trace paths with ERR_CODE_ILLEGAL_ARG, the short or empty ones as an unknown command), cuts it short or reads it differently. Apart from the private key, meshcore-rs makes these checks, and its README lists them. They assume companion firmware 1.16 or newer; older firmware takes frames of 172 instead of 176 bytes, so there a direct message or a command to a node holds at most 159 bytes.
 - Further details follow meshcore-rs, whose README lists where it differs from meshcore_py: for example `reload_contacts` forgets contacts removed on the device, and names longer than the 31 bytes the device keeps are cut at a character boundary.

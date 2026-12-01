@@ -805,26 +805,28 @@ pub async fn unsub_telemetry(c: &mut Ctx<'_>) -> CmdResult {
     Ok(1)
 }
 
-/// The duration of `sub_telemetry` in seconds: `int()` of the word, times
-/// 60 or 3600 with `m` or `h`. A number beyond 64 bits only fails where
-/// Python packs it for the device.
-fn telemetry_duration(text: &str) -> Result<i128, CmdError> {
-    let (number, factor) = if let Some(number) = text.strip_suffix('m') {
-        (number, 60)
-    } else if let Some(number) = text.strip_suffix('h') {
-        (number, 3600)
-    } else {
-        (text, 1)
-    };
-    match crate::util::py::int(number, 10) {
-        Ok(n) => Ok(i128::from(n) * factor),
-        Err(e) if e == TOO_BIG => Ok(if crate::util::py::strip(number).starts_with('-') {
-            i128::MIN
-        } else {
-            i128::MAX
-        }),
-        Err(e) => Err(CmdError::Failed(e)),
+/// Whole seconds from a duration (`int(parse_duration(text, unit))`): cut
+/// towards zero, and beyond 128 bits held at the limit, where Python fails
+/// alike when it packs the number for the device.
+fn whole_seconds(text: &str, unit: char) -> Result<i128, CmdError> {
+    let secs = crate::util::py::parse_duration(text, unit).map_err(CmdError::Failed)?;
+    if secs.is_nan() {
+        return Err(CmdError::Failed(
+            "cannot convert float NaN to integer".to_string(),
+        ));
     }
+    if secs.is_infinite() {
+        return Err(CmdError::Failed(
+            "cannot convert float infinity to integer".to_string(),
+        ));
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Ok(secs as i128)
+}
+
+/// The duration of `sub_telemetry` in seconds.
+fn telemetry_duration(text: &str) -> Result<i128, CmdError> {
+    whole_seconds(text, 's')
 }
 
 /// The duration as `meshcore_py` packs it (`to_bytes(2, "little")`).
@@ -1193,23 +1195,14 @@ pub async fn req_status(c: &mut Ctx<'_>) -> CmdResult {
     Ok(1)
 }
 
-/// Reads a time span of `req_mma` in seconds (`30s`, `5m`, `2h`, plain
-/// minutes) with `int()`, like the reference.
-fn mma_seconds(text: &str) -> Result<i64, CmdError> {
-    let last = text.chars().last().ok_or(CmdError::Params)?;
-    let (number, factor) = match last {
-        's' => (&text[..text.len() - 1], 1),
-        'm' => (&text[..text.len() - 1], 60),
-        'h' => (&text[..text.len() - 1], 3600),
-        _ => (text, 60),
-    };
-    Ok(crate::util::py::int(number, 10)
-        .map_err(CmdError::Failed)?
-        .saturating_mul(factor))
+/// A time span of `req_mma` in seconds (`30s`, `5m`, `2h`, `1d`, plain
+/// numbers are minutes).
+fn mma_seconds(text: &str) -> Result<i128, CmdError> {
+    whole_seconds(text, 'm')
 }
 
 /// A time span packed like `meshcore_py`'s `to_bytes(4)` (unsigned).
-fn mma_span(secs: i64) -> Result<u32, CmdError> {
+fn mma_span(secs: i128) -> Result<u32, CmdError> {
     u32::try_from(secs).map_err(|_| {
         CmdError::Failed(if secs < 0 {
             "can't convert negative int to unsigned".to_string()
@@ -1394,11 +1387,16 @@ mod tests {
         assert_eq!(mma_seconds("5m").ok(), Some(300));
         assert_eq!(mma_seconds("2h").ok(), Some(7200));
         assert_eq!(mma_seconds("10").ok(), Some(600));
-        assert!(matches!(mma_seconds(""), Err(CmdError::Params)));
+        assert_eq!(mma_seconds("1.5").ok(), Some(90));
+        assert_eq!(mma_seconds("1d").ok(), Some(86_400));
         assert!(
-            matches!(mma_seconds("xm"), Err(CmdError::Failed(m)) if m == "invalid literal for int() with base 10: 'x'")
+            matches!(mma_seconds(""), Err(CmdError::Failed(m)) if m == "could not convert string to float: ''")
+        );
+        assert!(
+            matches!(mma_seconds("xm"), Err(CmdError::Failed(m)) if m == "could not convert string to float: 'x'")
         );
         assert_eq!(mma_seconds("-1s").ok(), Some(-1));
+        assert_eq!(mma_seconds("-0.5s").ok(), Some(0));
         assert!(
             matches!(mma_span(-1), Err(CmdError::Failed(m)) if m == "can't convert negative int to unsigned")
         );
@@ -1413,28 +1411,23 @@ mod tests {
         assert_eq!(telemetry_duration("10m").ok(), Some(600));
         assert_eq!(telemetry_duration("2h").ok(), Some(7200));
         assert_eq!(telemetry_duration(" 3 ").ok(), Some(3));
+        assert_eq!(telemetry_duration("1.5h").ok(), Some(5400));
+        assert_eq!(telemetry_duration("2.9").ok(), Some(2));
+        assert_eq!(telemetry_duration("1d").ok(), Some(86_400));
         let failed = |text: &str| match telemetry_duration(text) {
             Err(CmdError::Failed(m)) => m,
             other => panic!("{other:?}"),
         };
-        assert_eq!(failed("m"), "invalid literal for int() with base 10: ''");
-        assert_eq!(
-            failed("1.5h"),
-            "invalid literal for int() with base 10: '1.5'"
-        );
-        assert_eq!(
-            failed("10mm"),
-            "invalid literal for int() with base 10: '10m'"
-        );
-        // beyond 64 bits it fails only when packed, like Python's
+        assert_eq!(failed("m"), "could not convert string to float: ''");
+        assert_eq!(failed("10mm"), "could not convert string to float: '10m'");
+        assert_eq!(failed("nan"), "cannot convert float NaN to integer");
+        assert_eq!(failed("-infh"), "cannot convert float infinity to integer");
+        // a number beyond 64 bits fails only when packed, like Python's
         assert_eq!(
             telemetry_duration("99999999999999999999").ok(),
-            Some(i128::MAX)
+            Some(100_000_000_000_000_000_000)
         );
-        assert_eq!(
-            telemetry_duration("-99999999999999999999m").ok(),
-            Some(i128::MIN)
-        );
+        assert_eq!(telemetry_duration("-1e300m").ok(), Some(i128::MIN));
         let packed = |d: i128| match telemetry_duration_u16(d) {
             Ok(d) => d.to_string(),
             Err(CmdError::Failed(m)) => m,

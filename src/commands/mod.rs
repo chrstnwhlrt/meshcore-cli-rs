@@ -25,7 +25,7 @@ use crate::util::json::{dumps, dumps_indent};
 
 pub use contacts::contact_path_str;
 pub use messaging::{Recipient, SendError, msg_ack, send_chan_msg, subscribe_to_msgs};
-pub use misc::seconds;
+pub use misc::{seconds, sleep_secs};
 pub use remote::{print_disc_trace_to, print_trace_to};
 
 /// Why a command stopped.
@@ -366,6 +366,13 @@ async fn dispatch(c: &mut Ctx<'_>, name: &str) -> CmdResult {
         "handlers" => {
             let value = c.app.handlers.list();
             c.json_line(&value);
+            Ok(0)
+        }
+        "timer" => misc::timer(c).await,
+        "timer_cancel" => misc::timer_cancel(c).await,
+        "timers" => {
+            let text = c.app.timers.list(c.app);
+            c.line(&text);
             Ok(0)
         }
         // kept for compatibility; chat mode is entered with -i

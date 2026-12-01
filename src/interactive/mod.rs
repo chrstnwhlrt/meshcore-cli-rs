@@ -182,29 +182,47 @@ fn build_prompt(app: &App, nav: &Nav, last_ack: bool) -> StyledPrompt {
     StyledPrompt::new(&p, color)
 }
 
+/// Why an alias could not be expanded.
+enum AliasError {
+    /// An `IndexError`, `KeyError` or `ValueError`, which the line reports.
+    Logged(String),
+    /// Any other exception, which leaves the line.
+    Raised(Raised),
+}
+
+impl From<crate::util::text::FormatError> for AliasError {
+    fn from(e: crate::util::text::FormatError) -> Self {
+        match e.kind {
+            FormatErrorKind::Memory => Self::Raised(Raised::Other(e.to_string())),
+            FormatErrorKind::Index | FormatErrorKind::Value => Self::Logged(e.to_string()),
+        }
+    }
+}
+
 /// Expands `@alias args` (`{c}` is the current contact or the first arg).
-fn expand_alias(app: &App, nav: &Nav, line: &str) -> Result<String, String> {
-    let args = shlex::split(&line[1..]).map_err(|e| e.to_string())?;
-    let name = args.first().ok_or("list index out of range")?;
+fn expand_alias(app: &App, contact: Option<&Target>, line: &str) -> Result<String, AliasError> {
+    let missing = || AliasError::Logged("list index out of range".to_string());
+    let args = shlex::split(&line[1..]).map_err(|e| AliasError::Logged(e.to_string()))?;
+    let name = args.first().ok_or_else(missing)?;
     // the KeyError of ALIASES[name] shows the name as repr
     let alias = app
         .state()
         .alias(name)
-        .ok_or_else(|| crate::util::json::py_repr_str(name))?;
+        .ok_or_else(|| AliasError::Logged(crate::util::json::py_repr_str(name)))?;
     let mut keywords = HashMap::new();
-    let positional: Vec<String> = if has_placeholder(&alias, "c").map_err(|e| e.to_string())? {
-        if let Some(target) = nav.contact.as_ref().filter(|t| t.kind() > 0) {
+    let positional: Vec<String> = if has_placeholder(&alias, "c")? {
+        if let Some(target) = contact.filter(|t| t.kind() > 0) {
             keywords.insert("c".to_string(), target.name());
             args[1..].to_vec()
         } else {
-            let c = args.get(1).ok_or("list index out of range")?;
+            let c = args.get(1).ok_or_else(missing)?;
             keywords.insert("c".to_string(), c.clone());
             args[2..].to_vec()
         }
     } else {
         args[1..].to_vec()
     };
-    SafeFormatter::format(&alias, &positional, &keywords).map_err(|e| e.to_string())
+    Ok(SafeFormatter::format(&alias, &positional, &keywords)?)
 }
 
 /// Fetches the contact list with a progress display (`get_contacts`).
@@ -316,6 +334,7 @@ pub async fn interactive_loop(app: &Arc<App>, json_output: bool) {
         Err(e) => {
             log::error!("Cannot start line editor: {e}");
             IN_LOOP.store(false, std::sync::atomic::Ordering::Relaxed);
+            app.timers.cancel_all();
             return;
         }
     };
@@ -324,9 +343,6 @@ pub async fn interactive_loop(app: &Arc<App>, json_output: bool) {
     let mut last_ack = true;
     // a prompt that cannot be shown ends the chat, as in the reference
     while output::stdout_error().is_none() {
-        // also without a scope, which resets one a failed change left
-        nav.scope = app.set_scope(nav.scope.as_deref()).await;
-
         let prompt = build_prompt(app, &nav, last_ack);
         let tree = completion::make_completion_dict(app, nav.contact.as_ref());
         editor.set_completion(Completion::Nested {
@@ -369,15 +385,6 @@ pub async fn interactive_loop(app: &Arc<App>, json_output: bool) {
         if matches!(line.as_str(), "quit" | "q" | "/quit" | "/q") {
             break;
         }
-        if line.starts_with('@') && line.len() > 1 {
-            match expand_alias(app, &nav, &line) {
-                Ok(expanded) => line = expanded,
-                Err(e) => {
-                    log::error!("Error {e}");
-                    continue;
-                }
-            }
-        }
 
         let mut json = json_output;
         if let Some(rest) = line.strip_prefix('.') {
@@ -387,6 +394,9 @@ pub async fn interactive_loop(app: &Arc<App>, json_output: bool) {
 
         let mut sink = Sink::Stdout;
         editor.lend();
+        let lock = app.cmd_lock.lock().await;
+        // also without a scope, which resets one a failed change left
+        nav.scope = app.set_scope(nav.scope.as_deref()).await;
         let result = Box::pin(process_redirected_line(
             app,
             &line,
@@ -396,6 +406,7 @@ pub async fn interactive_loop(app: &Arc<App>, json_output: bool) {
             "\n",
         ))
         .await;
+        drop(lock);
         let Some(idle) = LineEditor::take_back() else {
             log::error!("line editor lost");
             break;
@@ -420,6 +431,7 @@ pub async fn interactive_loop(app: &Arc<App>, json_output: bool) {
         }
     }
     IN_LOOP.store(false, std::sync::atomic::Ordering::Relaxed);
+    app.timers.cancel_all();
 }
 
 /// Result of processing a line: destination, scope and whether the last
@@ -531,6 +543,24 @@ pub async fn process_redirected_line(
 ) -> LineResult {
     let (contact, scope) = (nav.contact.clone(), nav.scope.clone());
     let unchanged = move || -> LineResult { Ok((contact.clone(), scope.clone(), true)) };
+
+    // an alias, also behind a redirection or in a timer's line
+    let expanded;
+    let line = if line.starts_with('@') && line.len() > 1 {
+        match expand_alias(app, nav.contact.as_ref(), line) {
+            Ok(text) => {
+                expanded = text;
+                expanded.as_str()
+            }
+            Err(AliasError::Logged(e)) => {
+                log::error!("Error {e}");
+                return unchanged();
+            }
+            Err(AliasError::Raised(raised)) => return Err(raised),
+        }
+    } else {
+        line
+    };
 
     if let Some(rest) = line.strip_prefix(">>").or_else(|| line.strip_prefix('>')) {
         let append = line.starts_with(">>");

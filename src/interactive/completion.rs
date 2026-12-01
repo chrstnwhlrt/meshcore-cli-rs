@@ -242,7 +242,16 @@ fn root_commands(
         "handler_attach",
         leaves(&["rxlog", "msgs", "chan_data", "telemetry"]),
     );
-    add_leaves(&mut root, &["handler_detach", "handlers"]);
+    add_leaves(
+        &mut root,
+        &[
+            "handler_detach",
+            "handlers",
+            "timer",
+            "timer_cancel",
+            "timers",
+        ],
+    );
     for key in [
         "login",
         "cmd",
@@ -307,6 +316,7 @@ fn root_commands(
         "?scope",
         "?contact_info",
         "?apply_to",
+        "?timer",
         "?at",
         "?lc",
         "?node_discover",
@@ -356,6 +366,7 @@ fn contact_commands() -> CompletionTree {
         "unsub_telemetry",
         "req_binary",
         "forget_password",
+        "timer",
     ])
 }
 

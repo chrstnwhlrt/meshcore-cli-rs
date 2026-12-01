@@ -628,7 +628,7 @@ pub async fn contact_timeout(c: &mut Ctx<'_>) -> CmdResult {
             c.error(&json!({"error": "unknown contact"}), &text);
         }
         Some(contact) => {
-            let secs = crate::util::py::float(c.arg(2)?).map_err(CmdError::Failed)?;
+            let secs = crate::util::py::parse_duration(c.arg(2)?, 's').map_err(CmdError::Failed)?;
             c.app
                 .state()
                 .timeouts

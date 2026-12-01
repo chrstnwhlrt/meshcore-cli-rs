@@ -235,7 +235,6 @@ pub async fn process_contact_chat_line(
     }
     if line.starts_with("sleep ") || line.starts_with("s ") {
         let parts: Vec<&str> = line.splitn(3, ' ').collect();
-        // int() in the reference; fractions are taken too, like `sleep`
         let (secs, cmd_pos) = match parts.get(1).map(|p| crate::commands::seconds(p)) {
             Some(Ok(secs)) => (secs, 2),
             Some(Err(_)) => (1.0, 1),
@@ -250,9 +249,10 @@ pub async fn process_contact_chat_line(
             .await?;
             sink.flush();
         }
-        if secs.is_finite() && secs > 0.0 {
-            tokio::time::sleep(crate::util::time::duration_from_secs(secs)).await;
-        }
+        // asyncio.sleep's ValueError for NaN leaves the line
+        crate::commands::sleep_secs(secs)
+            .await
+            .map_err(super::Raised::Value)?;
         return Ok(true);
     }
     if is_contact_command(&line) {
@@ -265,7 +265,7 @@ pub async fn process_contact_chat_line(
         return Ok(true);
     }
     if let Some(timeout) = line.strip_prefix("set timeout ") {
-        match crate::util::py::float(timeout.split(' ').next().unwrap_or_default()) {
+        match crate::util::py::parse_duration(timeout.split(' ').next().unwrap_or_default(), 's') {
             Ok(secs) => {
                 app.state()
                     .timeouts
@@ -367,6 +367,14 @@ pub async fn process_contact_chat_line(
         return Ok(true);
     }
     if let Some((first, rest)) = line.split_once(' ') {
+        if first == "timer" {
+            // a timer on this contact; a -c given after it still counts
+            let mut args = crate::util::shlex::split(&line)
+                .map_err(|e| super::Raised::Value(e.to_string()))?;
+            args.insert(1, format!("-c{name}"));
+            process_cmds(app, &args, json, sink, "\n").await;
+            return Ok(true);
+        }
         let mut first = first.to_string();
         if let Some((cmd, scope)) = first.rsplit_once('%') {
             let scope = scope.to_string();

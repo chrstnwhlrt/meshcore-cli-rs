@@ -76,6 +76,9 @@ pub fn command_help() -> &'static str {
     handler_attach <d> <c> : attach c as a handler for d (rxlog|msgs|chan_data|telemetry)
     handler_detach <n>     : detach an handler (from its handle n)
     handlers               : list attached handlers
+    timer <s> <c>          : runs command c every s seconds
+    timer_cancel <n>       : cancels a timer (from its handle n)
+    timers                 : lists current timers
     echo <text>            : prints text
   Messaging
     msg <name> <msg>       : send message to node by name           m  {
@@ -179,6 +182,7 @@ pub fn help_for(cmdname: &str) -> String {
         "lc" | "contacts" | "list" => LC_HELP,
         c if c.contains("telemetry") => TELEMETRY_HELP,
         c if c.contains("handler") => HANDLER_HELP,
+        c if c.contains("timer") => TIMER_HELP,
         _ => return format!("Sorry, no help yet for {cmdname}\n"),
     };
     // the reference prints each text with an empty line after it
@@ -188,7 +192,7 @@ pub fn help_for(cmdname: &str) -> String {
 const APPLY_TO_HELP: &str = r"apply_to <f> <cmd> : applies cmd to contacts matching filter <f>
     Filter is constructed with comma separated fields :
      - u, matches modification time < or > than a timestamp
-            (can also be days hours or minutes ago if followed by d,h or m)
+            (can also be days, hours, minutes or seconds ago if followed by d, h, m or s)
      - a, same as u but for advert time
      - t, matches the type (1: client, 2: repeater, 3: room, 4: sensor)
      - h, matches number of hops
@@ -510,7 +514,7 @@ Pulled telemetry is the historical way. In meshcore-cli this is done by issuing 
 
 There is also a pushed telemetry way. You have to subscribe to the node for getting the data, which will be pushed to you whenever a change is noticed.
 
- In meshcore-cli, to subscribe for telemetry you have to issue a `sub_telemetry` command. This command has three arguments: the contact, the duration of the registration (in seconds by default but can be specified by appending m or h) and the min_deltas structure, which describes the triggers for telemetry push. Min_delta can be sent as a json_encoding structure (same as the one issued by req_telemetry) or a compact structure, where each sensor is specified using the chan:lpp_type:delta format (ex: 1:voltage:0.1,1:temperature:0.5 will look for .1 variation in voltage and .5 variation in temperature from channel 1).
+ In meshcore-cli, to subscribe for telemetry you have to issue a `sub_telemetry` command. This command has three arguments: the contact, the duration of the registration (in seconds by default but can be specified by appending s, m, h or d) and the min_deltas structure, which describes the triggers for telemetry push. Min_delta can be sent as a json_encoding structure (same as the one issued by req_telemetry) or a compact structure, where each sensor is specified using the chan:lpp_type:delta format (ex: 1:voltage:0.1,1:temperature:0.5 will look for .1 variation in voltage and .5 variation in temperature from channel 1).
 
  Once you are subscribed, handlers mechanisms can be used to print the value using your own filters. You can subscribe to the telemetry handler by using `handler_attach telemetry <command>`.
 
@@ -527,6 +531,22 @@ meshcore-cli lets you attach shell processes to msgs, rxlog, chan_data or teleme
 
  * `handler_detach <n>` detaches handler with number `n`
  * `handlers` lists current handlers
+";
+
+/// `?timer`, `?timers` and any name with "timer" in it.
+const TIMER_HELP: &str = r"timer [-j] [-c<contact>] [-s<scope>] <s> <line>: runs line every s seconds (s can be postfixed with s, m, h or d)
+
+ * args:
+  - `-j` forces json output for the timed line.
+  - `-c` sets the contact the line is run from (`~` for root).
+  - `-s` sets the scope for the line, defaults to the current scope.
+
+ * `timer_cancel <n>` cancels timer number `n`
+ * `timers` lists current timers
+
+ * Note:
+  - The line has to be quoted if it has more than one word, redirections can be used inside the quotes.
+
 ";
 
 /// Help of the repeater mode (`-r`).

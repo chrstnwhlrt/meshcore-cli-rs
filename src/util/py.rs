@@ -362,6 +362,37 @@ pub fn int(text: &str, base: u32) -> Result<i64, String> {
     i64::from_str_radix(&signed, radix).map_err(|_| "int too big to convert".to_string())
 }
 
+/// `str(int(text))` for a decimal number of any size, which Python shows in
+/// the `KeyError` of a number no entry has.
+#[must_use]
+pub fn int_text(text: &str) -> Option<String> {
+    let ascii = ascii_digits(text);
+    let trimmed = ascii.trim();
+    let (negative, unsigned) = match trimmed.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+    };
+    if unsigned.is_empty()
+        || unsigned.starts_with('_')
+        || unsigned.ends_with('_')
+        || unsigned.contains("__")
+    {
+        return None;
+    }
+    let digits = unsigned.replace('_', "");
+    if !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let digits = digits.trim_start_matches('0');
+    Some(if digits.is_empty() {
+        "0".to_string()
+    } else if negative {
+        format!("-{digits}")
+    } else {
+        digits.to_string()
+    })
+}
+
 /// Python's `float(text)`.
 ///
 /// # Errors
@@ -406,6 +437,28 @@ pub fn float(text: &str) -> Result<f64, String> {
         return Err(error());
     }
     lower.parse::<f64>().map_err(|_| error())
+}
+
+/// The reference's `parse_duration(text, unit)`: seconds from a number
+/// with an optional unit `s`, `m`, `h` or `d` at its end (`unit` when it
+/// has none), as a float, so fractions, `nan` and `inf` pass.
+///
+/// # Errors
+///
+/// Returns the message of `float()` for what is left without the unit.
+pub fn parse_duration(text: &str, unit: char) -> Result<f64, String> {
+    let text = strip(text);
+    let (number, unit) = match text.chars().next_back() {
+        Some(last @ ('s' | 'm' | 'h' | 'd')) => (&text[..text.len() - 1], last),
+        _ => (text, unit),
+    };
+    let factor = match unit {
+        'm' => 60.0,
+        'h' => 3600.0,
+        'd' => 86_400.0,
+        _ => 1.0,
+    };
+    float(number).map(|value| value * factor)
 }
 
 #[cfg(test)]
@@ -601,5 +654,55 @@ mod tests {
             int("-0x8000000000000001", 0).unwrap_err(),
             "int too big to convert"
         );
+    }
+
+    #[test]
+    fn int_texts_like_python() {
+        assert_eq!(int_text(" 007 ").as_deref(), Some("7"));
+        assert_eq!(int_text("-0").as_deref(), Some("0"));
+        assert_eq!(
+            int_text("-1_000_000_000_000_000_000_000").as_deref(),
+            Some("-1000000000000000000000")
+        );
+        assert_eq!(int_text("\u{661}2").as_deref(), Some("12"));
+        assert_eq!(int_text("1__0"), None);
+        assert_eq!(int_text("x"), None);
+        assert_eq!(int_text(""), None);
+    }
+
+    #[test]
+    fn durations_like_the_reference() {
+        let ok = |text: &str, unit: char| parse_duration(text, unit).unwrap();
+        let err = |text: &str| parse_duration(text, 's').unwrap_err();
+        // the values Python 3.14 gives
+        assert_eq!(ok("5", 's'), 5.0);
+        assert_eq!(ok(" 5 ", 's'), 5.0);
+        assert_eq!(ok("5m", 's'), 300.0);
+        assert_eq!(ok("1.5h", 's'), 5400.0);
+        assert_eq!(ok("2d", 's'), 172_800.0);
+        assert_eq!(ok("5 m", 's'), 300.0);
+        assert_eq!(ok("\u{1c}5", 's'), 5.0);
+        assert_eq!(ok("\u{665}m", 's'), 300.0);
+        assert_eq!(ok("1_0", 's'), 10.0);
+        assert_eq!(ok(".5", 's'), 0.5);
+        assert_eq!(ok("4e-324", 's'), 5e-324);
+        assert!(ok("1e308d", 's').is_infinite());
+        assert!(ok("nanm", 's').is_nan());
+        assert!(ok("-0", 's').is_sign_negative());
+        // the unit given counts when the text has none
+        assert_eq!(ok("5", 'm'), 300.0);
+        assert_eq!(ok("5s", 'm'), 5.0);
+        assert_eq!(ok("1.5", 'm'), 90.0);
+        // float() names what is left without the unit
+        assert_eq!(err("m"), "could not convert string to float: ''");
+        assert_eq!(err(" "), "could not convert string to float: ''");
+        assert_eq!(err("5ms"), "could not convert string to float: '5m'");
+        assert_eq!(
+            err("5\u{1c}m"),
+            "could not convert string to float: '5\\x1c'"
+        );
+        assert_eq!(err("0x10"), "could not convert string to float: '0x10'");
+        assert_eq!(err("5M"), "could not convert string to float: '5M'");
+        assert_eq!(err("\u{bd}"), "could not convert string to float: '\u{bd}'");
     }
 }

@@ -1,0 +1,260 @@
+//! Command lines repeated every few seconds (`timer`, `timer_cancel`,
+//! `timers`).
+//!
+//! Each timer runs in a task of its own on the thread of the commands (a
+//! `LocalSet`), like the reference's asyncio task: from the command line
+//! while a command waits (`sleep`, `wk`, an answer of the device), in the
+//! chat while the prompt waits for input. The chat holds [`App::cmd_lock`]
+//! while it runs a line and a timer while its line runs, so the two take
+//! turns; a `sleep` in the chat holds the timers up.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::app::{App, Target};
+use crate::interactive::{Nav, process_redirected_line};
+use crate::output::Sink;
+use crate::util::json::{dumps, py_float_repr};
+
+tokio::task_local! {
+    /// The timer whose line runs in this task.
+    static CURRENT: u64;
+}
+
+/// What a timer runs, and how.
+#[derive(Debug, Clone)]
+pub struct Timer {
+    /// Its number (`timer_cancel <n>`).
+    pub id: u64,
+    /// Seconds between two runs.
+    pub secs: f64,
+    /// The line it runs, as typed in the chat.
+    pub cmd: String,
+    /// The scope the line runs in.
+    pub scope: String,
+    /// Where the line runs (`-c`), `None` at the root.
+    pub contact: Option<Target>,
+    /// Json output for the line (`-j`).
+    pub json: bool,
+}
+
+/// How a running timer is told to end.
+#[derive(Debug)]
+struct Control {
+    /// Ends the timer at once, also in the middle of its line.
+    cancelled: watch::Sender<bool>,
+    /// Ends the timer after the line that runs now (it cancelled itself).
+    last_run: AtomicBool,
+}
+
+/// A started timer.
+struct Running {
+    timer: Timer,
+    control: Arc<Control>,
+    task: JoinHandle<Result<(), String>>,
+}
+
+#[derive(Default)]
+struct Inner {
+    last_id: u64,
+    running: BTreeMap<u64, Running>,
+}
+
+/// Why `timer_cancel` failed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CancelError {
+    /// No such timer (Python's `KeyError`).
+    Unknown,
+    /// The timer had ended with this error before, which waiting for its
+    /// task raises in the reference.
+    Ended(String),
+}
+
+/// All timers (`TIMERS`).
+#[derive(Default)]
+pub struct Timers {
+    inner: Mutex<Inner>,
+}
+
+impl Timers {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        crate::util::lock(&self.inner)
+    }
+
+    /// The number for a new timer (`LAST_TIMER_ID`); it is used up even
+    /// when the timer then fails to start, as in the reference.
+    pub fn next_id(&self) -> u64 {
+        let mut inner = self.lock();
+        inner.last_id += 1;
+        inner.last_id
+    }
+
+    /// Starts a timer.
+    pub fn start(&self, app: &Arc<App>, timer: Timer) {
+        let control = Arc::new(Control {
+            cancelled: watch::Sender::new(false),
+            last_run: AtomicBool::new(false),
+        });
+        let task =
+            tokio::task::spawn_local(run(Arc::clone(app), timer.clone(), Arc::clone(&control)));
+        self.lock().running.insert(
+            timer.id,
+            Running {
+                timer,
+                control,
+                task,
+            },
+        );
+    }
+
+    /// Ends a timer (`timer_cancel`) and waits until its task is done; a
+    /// timer that cancels itself ends after the line that does it.
+    ///
+    /// # Errors
+    ///
+    /// [`CancelError::Unknown`] for a number no timer has, and the error a
+    /// timer ended with before.
+    pub async fn cancel(&self, id: u64) -> Result<Timer, CancelError> {
+        let Running {
+            timer,
+            control,
+            task,
+        } = self
+            .lock()
+            .running
+            .remove(&id)
+            .ok_or(CancelError::Unknown)?;
+        if CURRENT.try_with(|current| *current == id).unwrap_or(false) {
+            control.last_run.store(true, Ordering::SeqCst);
+            return Ok(timer);
+        }
+        control.cancelled.send_replace(true);
+        match task.await {
+            Ok(Err(e)) => Err(CancelError::Ended(e)),
+            _ => Ok(timer),
+        }
+    }
+
+    /// Ends all timers without waiting for them (the end of the chat).
+    pub fn cancel_all(&self) {
+        let running = std::mem::take(&mut self.lock().running);
+        for timer in running.into_values() {
+            timer.control.cancelled.send_replace(true);
+        }
+    }
+
+    /// Stops all timers at once (the end of the program).
+    pub fn abort_all(&self) {
+        let running = std::mem::take(&mut self.lock().running);
+        for timer in running.into_values() {
+            timer.task.abort();
+        }
+    }
+
+    /// The timers as json text (`json.dumps(TIMERS)`).
+    #[must_use]
+    pub fn list(&self, app: &App) -> String {
+        let timers: Vec<Timer> = self
+            .lock()
+            .running
+            .values()
+            .map(|r| r.timer.clone())
+            .collect();
+        let entries: Vec<String> = timers
+            .iter()
+            .map(|timer| {
+                format!(
+                    "{}: {}",
+                    dumps(&Value::from(timer.id.to_string())),
+                    describe(app, timer)
+                )
+            })
+            .collect();
+        format!("{{{}}}", entries.join(", "))
+    }
+}
+
+/// A timer as the reference dumps its dict, without the asyncio task: the
+/// seconds as Python's float, also `NaN` and `Infinity`, which a json
+/// value cannot hold.
+#[must_use]
+pub fn describe(app: &App, timer: &Timer) -> String {
+    let contact = match &timer.contact {
+        None => Value::Null,
+        Some(Target::Contact(contact)) => app.contact_value(contact),
+        Some(Target::Channel { name, index }) => {
+            json!({"adv_name": name, "type": 0, "chan_nb": index})
+        }
+    };
+    format!(
+        "{{\"id\": {}, \"secs\": {}, \"cmd\": {}, \"scope\": {}, \"contact\": {}, \"json\": {}}}",
+        timer.id,
+        py_float_repr(timer.secs),
+        dumps(&Value::from(timer.cmd.as_str())),
+        dumps(&Value::from(timer.scope.as_str())),
+        dumps(&contact),
+        timer.json
+    )
+}
+
+/// Waits until the timer is cancelled.
+async fn cancelled(control: &Control) {
+    let mut receiver = control.cancelled.subscribe();
+    let _ = receiver.wait_for(|cancelled| *cancelled).await;
+}
+
+/// The task of a timer (`run_timer`): waits, then runs the line in the
+/// timer's scope and goes back to the scope there was.
+async fn run(app: Arc<App>, timer: Timer, control: Arc<Control>) -> Result<(), String> {
+    loop {
+        tokio::select! {
+            biased;
+            () = cancelled(&control) => return Ok(()),
+            slept = crate::commands::sleep_secs(timer.secs) => slept?,
+        }
+        let lock = tokio::select! {
+            biased;
+            () = cancelled(&control) => return Ok(()),
+            lock = app.cmd_lock.lock() => lock,
+        };
+        let base = app.state().current_scope.clone().unwrap_or_default();
+        let switch = timer.scope != base;
+        let line = async {
+            if switch {
+                app.set_scope(Some(&timer.scope)).await;
+            }
+            let nav = Nav {
+                contact: timer.contact.clone(),
+                scope: Some(timer.scope.clone()),
+                prev_contact: None,
+                prev_scope: Some(base.clone()),
+            };
+            let mut sink = Sink::Stdout;
+            Box::pin(process_redirected_line(
+                &app, &timer.cmd, nav, timer.json, &mut sink, "\n",
+            ))
+            .await
+        };
+        let result = tokio::select! {
+            biased;
+            () = cancelled(&control) => None,
+            result = CURRENT.scope(timer.id, line) => Some(result),
+        };
+        // reported before the scope goes back, as except comes before finally
+        if let Some(Err(raised)) = &result {
+            log::error!("Timer {}: {}", timer.id, raised.message());
+        }
+        if switch {
+            app.set_scope(Some(&base)).await;
+        }
+        drop(lock);
+        if result.is_none() || control.last_run.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+    }
+}
