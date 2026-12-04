@@ -7,6 +7,11 @@ fn leaves(keys: &[&str]) -> CompletionTree {
     CompletionTree::leaves(keys.iter().copied())
 }
 
+/// The options of a command, with nothing after them.
+fn options(keys: &[&str]) -> CompletionTree {
+    CompletionTree::options(keys.iter().copied(), CompletionTree::new())
+}
+
 fn on_off() -> CompletionTree {
     leaves(&["on", "off"])
 }
@@ -178,33 +183,17 @@ fn root_commands(
     discovered: &CompletionTree,
 ) -> CompletionTree {
     let mut root = CompletionTree::new();
-    add_leaves(
-        &mut root,
-        &[
-            "public",
-            "chan",
-            "chan_data",
-            "ver",
-            "infos",
-            "advert",
-            "floodadv",
-            "cli",
-        ],
-    );
+    add_leaves(&mut root, &["public", "chan"]);
+    root.node("chan_data", options(&["-p"]));
+    add_leaves(&mut root, &["ver", "infos", "advert", "floodadv", "cli"]);
     root.node("msg", contacts.clone());
     add_leaves(&mut root, &["wait_ack", "time"]);
     root.node("clock", leaves(&["sync"]));
-    add_leaves(
-        &mut root,
-        &[
-            "reboot",
-            "card",
-            "upload_card",
-            "contacts",
-            "lc",
-            "pending_contacts",
-        ],
-    );
+    add_leaves(&mut root, &["reboot", "card", "upload_card"]);
+    for key in ["contacts", "lc"] {
+        root.node(key, options(&["-s", "-f", "-t", "-b", "-q", "-l"]));
+    }
+    root.leaf("pending_contacts");
     root.node("add_pending", pending.clone());
     root.leaf("flush_pending");
     for key in [
@@ -222,12 +211,15 @@ fn root_commands(
     root.node("advert_path", advert_path);
     root.node(
         "node_discover",
-        leaves(&[
-            "-tall", "-tsens", "-trep", "-tcomp", "-troom", "-tcli", "-f",
+        options(&[
+            "-f", "-tall", "-tsens", "-trep", "-tcomp", "-troom", "-tcli",
         ]),
     );
     root.leaf("list_discovered");
-    root.node("add_discovered", discovered.clone());
+    root.node(
+        "add_discovered",
+        CompletionTree::options(["-a", "-n"], discovered.clone()),
+    );
     root.leaf("trace");
     for key in [
         "reset_path",
@@ -248,16 +240,9 @@ fn root_commands(
         "handler_attach",
         leaves(&["rxlog", "msgs", "chan_data", "telemetry"]),
     );
-    add_leaves(
-        &mut root,
-        &[
-            "handler_detach",
-            "handlers",
-            "timer",
-            "timer_cancel",
-            "timers",
-        ],
-    );
+    add_leaves(&mut root, &["handler_detach", "handlers"]);
+    root.node("timer", options(&["-j", "-x", "-n", "-c", "-s", "-u"]));
+    add_leaves(&mut root, &["timer_cancel", "timers"]);
     for key in [
         "login",
         "cmd",
@@ -349,7 +334,7 @@ fn root_commands(
 
 /// Commands available inside any contact.
 fn contact_commands() -> CompletionTree {
-    leaves(&[
+    let mut tree = leaves(&[
         "contact_info",
         "contact_name",
         "contact_key",
@@ -372,8 +357,9 @@ fn contact_commands() -> CompletionTree {
         "unsub_telemetry",
         "req_binary",
         "forget_password",
-        "timer",
-    ])
+    ]);
+    tree.node("timer", options(&["-j", "-x", "-n", "-s", "-u"]));
+    tree
 }
 
 /// Commands inside a client.
@@ -546,7 +532,7 @@ pub fn make_completion_dict(app: &App, to: Option<&Target>) -> CompletionTree {
             state.channels.clone().unwrap_or_default(),
         )
     };
-    let mut discovered = leaves(&["-a"]);
+    let mut discovered = CompletionTree::new();
     for node in &discovered_nodes {
         discovered.leaf(vstr(node, "pubkey").chars().take(16).collect::<String>());
     }

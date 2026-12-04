@@ -226,17 +226,50 @@ async fn timer_target(app: &Arc<App>, name: &str) -> Result<Option<Target>, CmdE
     }))
 }
 
-/// `timer [-j] [-c<contact>] [-s<scope>] <secs> <line>`: runs the line every
-/// few seconds.
+/// The count of `-n<count>`: digits as `str.isdigit()` takes them, for a
+/// number above zero; `None` for anything else.
+///
+/// # Errors
+///
+/// The `ValueError` of `int()` for digits it does not read, like `²`, and
+/// a number beyond 64 bits.
+fn run_count(text: &str) -> Result<Option<u64>, CmdError> {
+    if !crate::util::py::isdigit(text) {
+        return Ok(None);
+    }
+    let number = crate::util::py::int(text, 10).map_err(CmdError::Failed)?;
+    Ok(u64::try_from(number).ok().filter(|&n| n > 0))
+}
+
+/// `timer [-j] [-x] [-n<count>] [-c<contact>] [-s<scope>] [-u] <secs>
+/// <line>`: runs the line every few seconds.
 pub async fn timer(c: &mut Ctx<'_>) -> CmdResult {
     let mut argnum = 2;
     let mut contact = None;
     let mut scope = c.app.state().current_scope.clone().unwrap_or_default();
     let mut json = c.json;
+    // None: runs until cancelled
+    let mut count = None;
+    let mut exec = false;
+    let mut stream = false;
     let mut valid = true;
     let mut pos = 1;
     while let Some(option) = super::next_option(&c.cmds[pos..])? {
         argnum += 1;
+        if option.starts_with("-x") {
+            exec = true;
+        }
+        if let Some(text) = option.strip_prefix("-n") {
+            if let Some(number) = run_count(text)? {
+                count = Some(number);
+            } else {
+                valid = false;
+                log::error!(
+                    "Invalid count {} for -n, expected a positive integer",
+                    crate::util::json::py_repr(&Value::from(text))
+                );
+            }
+        }
         if option.starts_with("-j") {
             json = true;
         }
@@ -249,6 +282,9 @@ pub async fn timer(c: &mut Ctx<'_>) -> CmdResult {
                 valid = false;
                 log::error!("Unknown contact {name}");
             }
+        }
+        if option.starts_with("-u") {
+            stream = true;
         }
         if let Some(value) = option.strip_prefix("-s") {
             scope = value.to_string();
@@ -266,9 +302,12 @@ pub async fn timer(c: &mut Ctx<'_>) -> CmdResult {
             scope,
             contact,
             json,
+            exec,
+            stream,
+            count,
         };
         let text = if c.json {
-            crate::timers::describe(c.app, &timer)
+            crate::timers::describe(c.app, &timer, timer.count)
         } else {
             format!("New timer {id}")
         };
@@ -283,21 +322,38 @@ pub async fn timer(c: &mut Ctx<'_>) -> CmdResult {
 
 /// `timer_cancel <n>`.
 pub async fn timer_cancel(c: &mut Ctx<'_>) -> CmdResult {
-    let id: u64 = entry_number(c.arg(1)?)?;
-    match c.app.timers.cancel(id).await {
-        Ok(timer) => {
+    // int(cmds[1]), and the number as Python shows it, of any size
+    let text = c.arg(1)?;
+    let (id, shown) = match crate::util::py::int(text, 10) {
+        Ok(number) => (u64::try_from(number).ok(), number.to_string()),
+        Err(e) => match crate::util::py::int_text(text) {
+            Some(big) => (None, big),
+            None => return Err(CmdError::Failed(e)),
+        },
+    };
+    let cancelled = match id {
+        Some(id) => c.app.timers.cancel(id).await,
+        None => Err(CancelError::Unknown),
+    };
+    match cancelled {
+        Ok((timer, remaining)) => {
             if c.json {
                 let text = format!(
                     "{{\"timer\": {}, \"status\": \"cancelled\"}}",
-                    crate::timers::describe(c.app, &timer)
+                    crate::timers::describe(c.app, &timer, remaining)
                 );
                 c.line(&text);
             } else {
-                c.line(&format!("Cancelled timer {id} of cmd {}", timer.cmd));
+                c.line(&format!("Cancelled timer {shown} of cmd {}", timer.cmd));
             }
             Ok(1)
         }
-        Err(CancelError::Unknown) => Err(CmdError::Failed(id.to_string())),
+        Err(CancelError::Unknown) => {
+            log::error!("No timer {shown} (unknown, cancelled or already finished)");
+            // returned before the end of next_cmd, without its debug line
+            c.early_return = true;
+            Ok(1)
+        }
         Err(CancelError::Ended(e)) => Err(CmdError::Failed(e)),
     }
 }

@@ -76,7 +76,7 @@ pub fn command_help() -> &'static str {
     handler_attach <d> <c> : attach c as a handler for d (rxlog|msgs|chan_data|telemetry)
     handler_detach <n>     : detach an handler (from its handle n)
     handlers               : list attached handlers
-    timer <s> <c>          : runs command c every s seconds
+    timer [-x] [-n<k>] <s> <c> : runs command c every s seconds (k times if -n, now if -x)
     timer_cancel <n>       : cancels a timer (from its handle n)
     timers                 : lists current timers
     echo <text>            : prints text
@@ -534,12 +534,15 @@ meshcore-cli lets you attach shell processes to msgs, rxlog, chan_data or teleme
 ";
 
 /// `?timer`, `?timers` and any name with "timer" in it.
-const TIMER_HELP: &str = r"timer [-j] [-c<contact>] [-s<scope>] <s> <line>: runs line every s seconds (s can be postfixed with s, m, h or d)
+const TIMER_HELP: &str = r"timer [-j] [-x] [-n<count>] [-c<contact>] [-s<scope>] [-u] <s> <line>: runs line every s seconds (s can be postfixed with s, m, h or d)
 
  * args:
   - `-j` forces json output for the timed line.
+  - `-x` executes the line immediately, then every `s` seconds (without it, the first run happens after `s` seconds).
+  - `-n` runs the line `count` times, then disarms the timer (default: runs until cancelled).
   - `-c` sets the contact the line is run from (`~` for root).
   - `-s` sets the scope for the line, defaults to the current scope.
+  - `-u` will execute the command unbuffered in case of redirection (buffering is necessary to easily print output above prompt).
 
  * `timer_cancel <n>` cancels timer number `n`
  * `timers` lists current timers

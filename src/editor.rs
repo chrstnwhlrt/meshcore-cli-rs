@@ -70,6 +70,15 @@ impl Prompt for StyledPrompt {
 #[derive(Debug, Clone, Default)]
 pub struct CompletionTree {
     entries: Vec<(String, Option<CompletionTree>)>,
+    /// The options of a command (the reference's `OptionsCompleter`); the
+    /// entries are then what follows the options.
+    options: Option<Vec<String>>,
+}
+
+/// The first two characters of a word (`word[:2]`).
+fn first_two(word: &str) -> &str {
+    let end = word.char_indices().nth(2).map_or(word.len(), |(i, _)| i);
+    &word[..end]
 }
 
 impl CompletionTree {
@@ -78,6 +87,20 @@ impl CompletionTree {
     pub const fn new() -> Self {
         Self {
             entries: Vec::new(),
+            options: None,
+        }
+    }
+
+    /// Builds the options of a command, followed by the words of `then`.
+    #[must_use]
+    pub fn options<I, S>(options: I, then: Self) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            entries: then.entries,
+            options: Some(options.into_iter().map(Into::into).collect()),
         }
     }
 
@@ -152,6 +175,50 @@ impl CompletionTree {
     /// reference's `MyNestedCompleter`.
     #[must_use]
     pub fn complete(&self, text: &str, slash_paths: bool) -> (usize, Vec<String>) {
+        match &self.options {
+            Some(options) => self.complete_options(options, text),
+            None => self.complete_nested(text, slash_paths),
+        }
+    }
+
+    /// The reference's `OptionsCompleter`: the options as long as only
+    /// options come before the word, each once by its first two characters
+    /// (`-tall` also stands for `-trep`), and the entries for the words
+    /// after the options. The word is all the text after the last space.
+    fn complete_options(&self, options: &[String], text: &str) -> (usize, Vec<String>) {
+        // the nested completer above hands the text on without leading
+        // white space
+        let words: Vec<&str> = crate::util::py::lstrip(text).split(' ').collect();
+        let (current, before) = words.split_last().unwrap_or((&"", &[]));
+        let done: Vec<&str> = before.iter().copied().filter(|w| !w.is_empty()).collect();
+        let leading = done.iter().take_while(|w| w.starts_with('-')).count();
+        let mut start = text.len() - current.len();
+        let mut candidates = Vec::new();
+        if leading == done.len() && (current.is_empty() || current.starts_with('-')) {
+            let used: Vec<&str> = done.iter().map(|w| first_two(w)).collect();
+            candidates.extend(
+                options
+                    .iter()
+                    .filter(|o| !used.contains(&first_two(o)) && o.starts_with(current))
+                    .cloned(),
+            );
+        }
+        if !current.starts_with('-') {
+            let mut rest = done[leading..].to_vec();
+            rest.push(current);
+            let rest = rest.join(" ");
+            let (rest_start, more) = self.complete_nested(&rest, false);
+            if !more.is_empty() {
+                // the completed word ends both texts
+                start = text.len() - (rest.len() - rest_start);
+                candidates.extend(more);
+            }
+        }
+        (start, candidates)
+    }
+
+    /// `prompt_toolkit`'s `NestedCompleter` (`MyNestedCompleter` at the top).
+    fn complete_nested(&self, text: &str, slash_paths: bool) -> (usize, Vec<String>) {
         // prompt_toolkit's NestedCompleter: the first word goes to the
         // next level once the line holds a space
         let trimmed = crate::util::py::lstrip(text);
@@ -553,6 +620,82 @@ mod tests {
         let (start, c) = tree().complete("set\tradio f", false);
         assert_eq!(start, 10);
         assert_eq!(c, vec!["f,bw,sf,cr"]);
+    }
+
+    fn options_tree() -> CompletionTree {
+        let none = CompletionTree::new;
+        let mut root = CompletionTree::new();
+        root.node(
+            "timer",
+            CompletionTree::options(["-j", "-x", "-n", "-c", "-s", "-u"], none()),
+        );
+        root.node(
+            "node_discover",
+            CompletionTree::options(
+                [
+                    "-f", "-tall", "-tsens", "-trep", "-tcomp", "-troom", "-tcli",
+                ],
+                none(),
+            ),
+        );
+        let then = CompletionTree::leaves(["abcdef0123456789", "ABCDEF0011223344", "zz"]);
+        root.node(
+            "add_discovered",
+            CompletionTree::options(["-a", "-n"], then),
+        );
+        root
+    }
+
+    /// Cases as the reference's `OptionsCompleter` completes them.
+    #[test]
+    fn completes_options_like_the_reference() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            ("timer ", "", &["-j", "-x", "-n", "-c", "-s", "-u"]),
+            ("timer -j -", "-", &["-x", "-n", "-c", "-s", "-u"]),
+            ("timer -j -x -n5 ", "", &["-c", "-s", "-u"]),
+            ("timer -n", "-n", &["-n"]),
+            ("timer -nab", "", &[]),
+            ("timer -j 10 ", "", &[]),
+            ("timer  -j  ", "", &["-x", "-n", "-c", "-s", "-u"]),
+            ("timer\t-j ", "", &["-x", "-n", "-c", "-s", "-u"]),
+            ("timer -j\t-x ", "", &["-x", "-n", "-c", "-s", "-u"]),
+            (
+                "timer -\u{e4}b -",
+                "-",
+                &["-j", "-x", "-n", "-c", "-s", "-u"],
+            ),
+            (
+                "node_discover -t",
+                "-t",
+                &["-tall", "-tsens", "-trep", "-tcomp", "-troom", "-tcli"],
+            ),
+            ("node_discover -tall -", "-", &["-f"]),
+            (
+                "add_discovered ",
+                "",
+                &["-a", "-n", "abcdef0123456789", "ABCDEF0011223344", "zz"],
+            ),
+            ("add_discovered -", "-", &["-a", "-n"]),
+            (
+                "add_discovered -a ",
+                "",
+                &["-n", "abcdef0123456789", "ABCDEF0011223344", "zz"],
+            ),
+            (
+                "add_discovered  -a  ab",
+                "ab",
+                &["abcdef0123456789", "ABCDEF0011223344"],
+            ),
+            ("add_discovered -a abc ", "", &[]),
+            ("add_discovered x -", "", &[]),
+        ];
+        for (text, word, expected) in cases {
+            let (start, candidates) = options_tree().complete(text, false);
+            assert_eq!(candidates, *expected, "{text:?}");
+            if !expected.is_empty() {
+                assert_eq!(&text[start..], *word, "{text:?}");
+            }
+        }
     }
 
     #[test]

@@ -101,6 +101,9 @@ pub struct Ctx<'a> {
     pub sink: &'a mut Sink,
     /// Collected output, written to the sink when the command is done.
     pub out: String,
+    /// The command returned before the end of the reference's `next_cmd`,
+    /// which leaves out its debug line "cmd ... processed".
+    pub early_return: bool,
 }
 
 impl Ctx<'_> {
@@ -198,6 +201,7 @@ async fn next_cmd(
         end,
         sink,
         out: String::new(),
+        early_return: false,
     };
     let result = dispatch(&mut ctx, &name).await;
     // Ctrl-C at a prompt deeper down: next_cmd catches KeyboardInterrupt
@@ -207,10 +211,12 @@ async fn next_cmd(
     }
     match result {
         Ok(argnum) => {
-            log::debug!(
-                "cmd {} processed ...",
-                crate::util::json::py_str_list(&cmds[..(argnum + 1).min(cmds.len())])
-            );
+            if !ctx.early_return {
+                log::debug!(
+                    "cmd {} processed ...",
+                    crate::util::json::py_str_list(&cmds[..(argnum + 1).min(cmds.len())])
+                );
+            }
             (Next::Consumed(argnum + 1), ctx.out)
         }
         Err(CmdError::Unknown) => {

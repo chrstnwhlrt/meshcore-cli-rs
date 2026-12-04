@@ -16,7 +16,7 @@ It is a port of [meshcore-cli](https://github.com/meshcore-dev/meshcore-cli), th
 
 ## Status
 
-The port follows meshcore-cli 1.6.13 (commit `9069c07` from 2026-12-01), with meshcore_py 2.3.22 as the reference for the protocol.
+The port follows meshcore-cli 1.6.14 with the commit after it (`8fc1047` from 2026-12-04), with meshcore_py 2.3.22 as the reference for the protocol.
 
 Devices are reached over a serial port (USB), TCP or BLE. BLE goes through BlueZ and is available on Linux only (feature `ble`, on by default); on other systems the BLE options are accepted and ignored.
 
@@ -148,10 +148,11 @@ meshcore-cli-rs -s /dev/ttyUSB0 login Sensor1 password handler_attach telemetry 
 
 ### Timers
 
-`timer <time> <line>` runs a chat line again and again, with the time in between, and prints the number of the new timer. The line needs quotes when it has more than one word; it may hold redirections, a pipeline or an `@alias`. `-c<contact>` runs it at a contact or channel (`-c~` at the node), `-s<scope>` in another flood scope and `-j` with JSON output. In chat mode at a contact, `timer` runs the line at that contact; in a channel it is sent as a message like any other text. `timers` lists the timers, `timer_cancel <n>` ends one.
+`timer <time> <line>` runs a chat line again and again, with the time in between, and prints the number of the new timer. The line needs quotes when it has more than one word; it may hold redirections, a pipeline or an `@alias`. `-c<contact>` runs it at a contact or channel (`-c~` at the node), `-s<scope>` in another flood scope and `-j` with JSON output. `-x` runs the line the first time at once instead of after the first wait, and `-n<count>` runs it that many times, after which the timer is gone. When the line pipes to a program (`| grep ...`), what the program writes is printed in one piece when it is done, so that it shows above the prompt; with `-u` it goes to the terminal as it comes, like for a line typed in the chat. In chat mode at a contact, `timer` runs the line at that contact; in a channel it is sent as a message like any other text. `timers` lists the timers with the runs they have left, `timer_cancel <n>` ends one.
 
 ```bash
 meshcore-cli-rs -s /dev/ttyUSB0 timer 15m "rs Rep1" wk   # status of Rep1 every 15 minutes, until Enter
+meshcore-cli-rs -s /dev/ttyUSB0 timer -x -n3 10m "chan 1 hi" sleep 21m   # now and twice more, 10 minutes apart
 ```
 
 On the command line, timers only run while a command waits, so the commands end with `sleep <time>` or `wk`. In chat mode they run while the prompt waits for input, and a `sleep` or `wk` there holds them up until it returns. Leaving chat mode ends all timers.
@@ -214,7 +215,7 @@ Fixed in this port, where the reference fails or prints wrong data:
 - `add_contact` with a key that is not 32 bytes long reports the command format. The reference sends it, and the device reads the fields after the key into it.
 - After `reset_path` a contact reads `"out_path_hash_mode": -1` like one the device reports without a path; the reference keeps the old mode in its copy of the contact until the contacts are loaded again.
 - `lc` adds the distances (`d` in the format or the sort order) to its own output only. The reference also stores them in its contacts, so they show up in later JSON of the same run (`contact_info`, `lc -j`).
-- A timer whose line cancels it (`timer 1h "timer_cancel 1"`) ends after that run. In the reference it keeps running without a number, and its line fails each time. A timer of NaN seconds never runs, as in the reference; there its task's error can also show up as a traceback when the program ends.
+- A timer whose line cancels it (`timer 1h "timer_cancel 1"`) ends after that run. In the reference it keeps running without a number (with `-n` until its runs are used up), and its `timer_cancel` then reports each time that there is no such timer. A timer of NaN seconds never runs, with `-x` only once, as in the reference; there its task's error can also show up as a traceback when the program ends.
 - `trywait_msg nan` gives up at once. In the reference the event loop fails on the NaN timeout, and the program ends with "Error: cannot convert float NaN to integer".
 - A line of the `scopes` file that is not `<channel> <scope>` is reported as an error. The reference means to do that too, but its message is lost because logging is set up only after the file is read.
 - A `scopes` file, repeater mode script or region file that cannot be read or is not UTF-8, and a region file that cannot be written, are reported as an error. The reference fails with a Python error, for `scopes` at every start and for a region file that is not UTF-8 after it sent part of it.
@@ -227,7 +228,7 @@ Behaves differently on purpose:
 - `msgs_subscribe` and chat mode fetch all waiting messages and show them before the next command runs. meshcore_py fetches one and leaves the rest until the device announces new messages.
 - `get max_attempts` exists next to `set max_attempts`.
 - A contact timeout of `nan` or `inf` (`contact_timeout`, `set timeout`) shows as `null` in JSON (`contact_info`, `timers`); the reference writes `NaN` and `Infinity` there, which JSON does not have.
-- Whole numbers beyond 64 bits are refused with "int too big to convert". Python reads them and fails only when it packs them for the device, partly with another message, or takes them as they are, for example as a retry count.
+- Whole numbers beyond 64 bits are refused with "int too big to convert". Python reads them and fails only when it packs them for the device, partly with another message, or takes them as they are, for example as a retry count or the count of `timer -n`.
 - There is no search for companions on the network over mDNS, which the reference does with zeroconf since 1.6.13: `-l` and `-S` list no TCP devices, and `-t` with a name it cannot connect to reports the error instead of looking the name up over mDNS.
 - `-D` keeps debug logging with `-j` and `-q`; the reference switches back to errors only once it is connected.
 - Wrong options, failed connections (in repeater mode also one that breaks later) and init scripts that cannot be read end with exit code 1 and the message of the reference; the reference ends with 0, after a failed serial connection or script also with a Python traceback. Output that cannot be written, on a full disk or into a pipe nobody reads any more, ends the commands with exit code 1 as well; the reference ends them with 120.

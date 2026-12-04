@@ -404,6 +404,7 @@ pub async fn interactive_loop(app: &Arc<App>, json_output: bool) {
             json,
             &mut sink,
             "\n",
+            true,
         ))
         .await;
         drop(lock);
@@ -532,7 +533,30 @@ async fn pending_ctrl_c() {
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 }
 
+/// The output of a process, read to its end and decoded as Python's text
+/// mode does: UTF-8 with universal newlines. `None` for bytes that are no
+/// UTF-8, which raise a `ValueError` there.
+async fn read_output(
+    mut output: std::process::ChildStdout,
+) -> Result<Option<String>, std::io::Error> {
+    let bytes = tokio::task::spawn_blocking(move || {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut output, &mut bytes).map(|_| bytes)
+    })
+    .await
+    .map_err(std::io::Error::other)
+    .flatten()?;
+    Ok(String::from_utf8(bytes)
+        .ok()
+        .map(|text| py::universal_newlines(&text)))
+}
+
 /// Handles redirections at the start of a line (`process_redirected_line`).
+///
+/// Without `stream` (a timer's line without `-u`), a process the line
+/// pipes to writes into a pipe, and what it wrote goes to the sink in one
+/// piece once its input is closed and its output ends, so that it shows
+/// above the prompt.
 pub async fn process_redirected_line(
     app: &Arc<App>,
     line: &str,
@@ -540,6 +564,7 @@ pub async fn process_redirected_line(
     json: bool,
     sink: &mut Sink,
     end: &str,
+    stream: bool,
 ) -> LineResult {
     let (contact, scope) = (nav.contact.clone(), nav.scope.clone());
     let unchanged = move || -> LineResult { Ok((contact.clone(), scope.clone(), true)) };
@@ -587,6 +612,7 @@ pub async fn process_redirected_line(
                     json,
                     &mut file_sink,
                     end,
+                    true,
                 ))
                 .await;
                 // the redirection catches a ValueError of the line it runs,
@@ -636,12 +662,16 @@ pub async fn process_redirected_line(
             report_spawn_error(&crate::handlers::empty_program_error(), &pcom, &argv[0]);
             return unchanged();
         }
-        let stdout = match sink.take_stdio() {
-            Ok(stdout) => stdout,
-            Err(e) => {
-                log::error!("Cannot pipe: {e}");
-                return unchanged();
+        let stdout = if stream {
+            match sink.take_stdio() {
+                Ok(stdout) => stdout,
+                Err(e) => {
+                    log::error!("Cannot pipe: {e}");
+                    return unchanged();
+                }
             }
+        } else {
+            std::process::Stdio::piped()
         };
         let child = std::process::Command::new(&argv[0])
             .args(&argv[1..])
@@ -656,10 +686,13 @@ pub async fn process_redirected_line(
             }
         };
         let stdin = child.stdin.take();
+        // only there without stream
+        let output = child.stdout.take();
         let reader = Reader(Some((child, Running::new())));
         let (result, broken) = match stdin {
             Some(stdin) => {
-                // closed before the process is waited for
+                // closed before the output is read and the process is
+                // waited for
                 let mut child_sink = Sink::Child(stdin, None);
                 let result = Box::pin(process_redirected_line(
                     app,
@@ -668,6 +701,7 @@ pub async fn process_redirected_line(
                     json,
                     &mut child_sink,
                     end,
+                    true,
                 ))
                 .await;
                 let broken = child_sink.broken();
@@ -675,6 +709,16 @@ pub async fn process_redirected_line(
             }
             None => (unchanged(), None),
         };
+        // without stream the output goes to the sink after the line, before
+        // the process is waited for; after a failure it is closed unread
+        let mut failure = None;
+        if let (Some(output), Ok(_), None) = (output, &result, &broken) {
+            match read_output(output).await {
+                Ok(Some(text)) => sink.write(&text),
+                Ok(None) => failure = Some("Couldn't parse name".to_string()),
+                Err(e) => failure = Some(format!("Cannot pipe: {}", py::os_error(&e, None))),
+            }
+        }
         reader.ended().await;
         pending_ctrl_c().await;
         // the redirection catches a ValueError of the line it runs, and
@@ -686,6 +730,11 @@ pub async fn process_redirected_line(
         if let Some(e) = broken {
             log::error!("Cannot pipe: {e}");
             return unchanged();
+        }
+        // output that is no UTF-8 or could not be read: the line's result
+        // stays, as the exception comes after it
+        if let Some(message) = failure {
+            log::error!("{message}");
         }
         return result;
     }
@@ -765,7 +814,10 @@ pub async fn process_redirected_line(
         };
         let result = match formatted {
             Ok(mcline) => {
-                Box::pin(process_redirected_line(app, &mcline, nav, json, sink, end)).await
+                Box::pin(process_redirected_line(
+                    app, &mcline, nav, json, sink, end, true,
+                ))
+                .await
             }
             Err(e) => match e.kind {
                 FormatErrorKind::Index => Err(Raised::Index(e.to_string())),

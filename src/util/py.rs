@@ -91,6 +91,45 @@ pub fn decimal(c: char) -> Option<u32> {
     })
 }
 
+/// The digits that are no decimal digits, like `²` or `①` (numeric type
+/// Digit of Unicode 16.0, as in Python 3.14), as ranges of code points.
+const OTHER_DIGITS: [(u32, u32); 20] = [
+    (0xB2, 0xB3),
+    (0xB9, 0xB9),
+    (0x1369, 0x1371),
+    (0x19DA, 0x19DA),
+    (0x2070, 0x2070),
+    (0x2074, 0x2079),
+    (0x2080, 0x2089),
+    (0x2460, 0x2468),
+    (0x2474, 0x247C),
+    (0x2488, 0x2490),
+    (0x24EA, 0x24EA),
+    (0x24F5, 0x24FD),
+    (0x24FF, 0x24FF),
+    (0x2776, 0x277E),
+    (0x2780, 0x2788),
+    (0x278A, 0x2792),
+    (0x10A40, 0x10A43),
+    (0x10E60, 0x10E68),
+    (0x11052, 0x1105A),
+    (0x1F100, 0x1F10A),
+];
+
+/// Python's `str.isdigit()`: not empty, and only decimal digits of any
+/// script or other digits like `²`, which `int()` does not read.
+#[must_use]
+pub fn isdigit(text: &str) -> bool {
+    !text.is_empty()
+        && text.chars().all(|c| {
+            let code = u32::from(c);
+            decimal(c).is_some()
+                || OTHER_DIGITS
+                    .iter()
+                    .any(|&(first, last)| (first..=last).contains(&code))
+        })
+}
+
 /// The text as `int()` and `float()` read it: every Unicode decimal digit
 /// counts as its ASCII digit (`_PyUnicode_TransformDecimalAndSpaceToASCII`).
 fn ascii_digits(text: &str) -> String {
@@ -489,6 +528,27 @@ mod tests {
                 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a,
                 0x2028, 0x2029, 0x202f, 0x205f, 0x3000
             ]
+        );
+    }
+
+    #[test]
+    fn digits_like_python_isdigit() {
+        assert!(isdigit("0123"));
+        assert!(isdigit("\u{663}\u{b2}\u{2460}"));
+        assert!(!isdigit(""));
+        assert!(!isdigit("1_0"));
+        assert!(!isdigit(" 1"));
+        assert!(!isdigit("-1"));
+        assert!(!isdigit("\u{bd}"));
+        // Python 3.14: 760 decimal digits and 128 other digits
+        let digits: Vec<char> = (0..0x11_0000)
+            .filter_map(char::from_u32)
+            .filter(|c| isdigit(&c.to_string()))
+            .collect();
+        assert_eq!(digits.len(), 888);
+        assert_eq!(
+            digits.iter().filter(|&&c| decimal(c).is_some()).count(),
+            760
         );
     }
 
