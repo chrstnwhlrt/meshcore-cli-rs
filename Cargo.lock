@@ -704,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "meshcore-cli-rs"
-version = "0.10.23"
+version = "0.10.24"
 dependencies = [
  "jiff",
  "libc",
