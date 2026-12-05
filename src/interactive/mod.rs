@@ -12,6 +12,7 @@ mod chat;
 mod completion;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use rustyline::error::ReadlineError;
@@ -533,22 +534,93 @@ async fn pending_ctrl_c() {
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 }
 
-/// The output of a process, read to its end and decoded as Python's text
-/// mode does: UTF-8 with universal newlines. `None` for bytes that are no
-/// UTF-8, which raise a `ValueError` there.
-async fn read_output(
-    mut output: std::process::ChildStdout,
-) -> Result<Option<String>, std::io::Error> {
-    let bytes = tokio::task::spawn_blocking(move || {
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut output, &mut bytes).map(|_| bytes)
-    })
-    .await
-    .map_err(std::io::Error::other)
-    .flatten()?;
-    Ok(String::from_utf8(bytes)
-        .ok()
-        .map(|text| py::universal_newlines(&text)))
+/// What [`Output`] reads while the line still runs. Beyond it, it waits
+/// for the end of the line, as the reference does with all of it, so that
+/// a process writing without end only fills the pipe meanwhile.
+const EARLY_OUTPUT: usize = 64 * 1024 * 1024;
+
+/// What a process writes into a pipe, read by a thread of its own from the
+/// start. The reference reads it only after the line, so a process that
+/// writes more than the pipe holds before its input ends, like `cat` with a
+/// long output, waits for the reader while the line waits for the process.
+struct Output {
+    /// Set when the output is not wanted (dropped): the thread stops after
+    /// the read it waits for and closes the pipe, as the reference closes
+    /// it unread.
+    unwanted: Arc<AtomicBool>,
+    /// Tells the thread that the line is done; dropped unsent when the
+    /// output is not wanted.
+    line_done: Option<std::sync::mpsc::Sender<()>>,
+    /// What the process wrote, once it closed the pipe.
+    bytes: tokio::sync::oneshot::Receiver<std::io::Result<Vec<u8>>>,
+}
+
+impl Output {
+    /// Starts reading the pipe.
+    fn read(pipe: std::process::ChildStdout) -> Self {
+        Self::start(pipe, EARLY_OUTPUT)
+    }
+
+    /// Starts reading the pipe, at most `early` bytes before the line is
+    /// done.
+    fn start(mut pipe: std::process::ChildStdout, early: usize) -> Self {
+        let unwanted = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&unwanted);
+        let (line_done, done) = std::sync::mpsc::channel::<()>();
+        let (sender, bytes) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let mut chunk = vec![0; 64 * 1024];
+            let mut limit = Some(early);
+            let result = loop {
+                if limit.is_some_and(|limit| bytes.len() >= limit) {
+                    if done.recv().is_err() {
+                        return;
+                    }
+                    limit = None;
+                }
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                match std::io::Read::read(&mut pipe, &mut chunk) {
+                    Ok(0) => break Ok(bytes),
+                    Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => break Err(e),
+                }
+            };
+            let _ = sender.send(result);
+        });
+        Self {
+            unwanted,
+            line_done: Some(line_done),
+            bytes,
+        }
+    }
+
+    /// The output once the process closed the pipe, decoded as Python's
+    /// text mode does: UTF-8 with universal newlines. `None` for bytes that
+    /// are no UTF-8, which raise a `ValueError` there.
+    async fn text(&mut self) -> Result<Option<String>, std::io::Error> {
+        if let Some(line_done) = self.line_done.take() {
+            let _ = line_done.send(());
+        }
+        let bytes = (&mut self.bytes)
+            .await
+            .map_err(std::io::Error::other)
+            .flatten()?;
+        Ok(String::from_utf8(bytes)
+            .ok()
+            .map(|text| py::universal_newlines(&text)))
+    }
+}
+
+impl Drop for Output {
+    /// Stops the thread; one that waits for the end of the line ends with
+    /// the sender.
+    fn drop(&mut self) {
+        self.unwanted.store(true, Ordering::SeqCst);
+    }
 }
 
 /// Handles redirections at the start of a line (`process_redirected_line`).
@@ -687,7 +759,7 @@ pub async fn process_redirected_line(
         };
         let stdin = child.stdin.take();
         // only there without stream
-        let output = child.stdout.take();
+        let output = child.stdout.take().map(Output::read);
         let reader = Reader(Some((child, Running::new())));
         let (result, broken) = match stdin {
             Some(stdin) => {
@@ -710,10 +782,10 @@ pub async fn process_redirected_line(
             None => (unchanged(), None),
         };
         // without stream the output goes to the sink after the line, before
-        // the process is waited for; after a failure it is closed unread
+        // the process is waited for; after a failure it is not wanted
         let mut failure = None;
-        if let (Some(output), Ok(_), None) = (output, &result, &broken) {
-            match read_output(output).await {
+        if let (Some(mut output), Ok(_), None) = (output, &result, &broken) {
+            match output.text().await {
                 Ok(Some(text)) => sink.write(&text),
                 Ok(None) => failure = Some("Couldn't parse name".to_string()),
                 Err(e) => failure = Some(format!("Cannot pipe: {}", py::os_error(&e, None))),
@@ -1337,5 +1409,64 @@ mod tests {
         assert!(!same_target(Some(&a), Some(&c)));
         assert!(same_target(None, None));
         assert!(!same_target(Some(&a), None));
+    }
+
+    /// `cat`, which writes what it reads.
+    #[cfg(unix)]
+    fn cat() -> std::process::Child {
+        std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_is_read_while_the_line_writes() {
+        let mut child = cat();
+        let mut output = Output::read(child.stdout.take().unwrap());
+        let mut stdin = child.stdin.take().unwrap();
+        // far more than the two pipes hold, all written before the output
+        // is asked for
+        let text = "line\n".repeat(200_000);
+        std::io::Write::write_all(&mut stdin, text.as_bytes()).unwrap();
+        drop(stdin);
+        let read = tokio::time::timeout(std::time::Duration::from_secs(10), output.text()).await;
+        assert_eq!(read.unwrap().unwrap(), Some(text));
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_beyond_the_early_limit_waits_for_the_line() {
+        let mut child = cat();
+        let mut output = Output::start(child.stdout.take().unwrap(), 4096);
+        let mut stdin = child.stdin.take().unwrap();
+        let text = "line\n".repeat(200_000);
+        let written = text.clone();
+        let line =
+            std::thread::spawn(move || std::io::Write::write_all(&mut stdin, written.as_bytes()));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // cat waits for the reader, the line for cat
+        assert!(!line.is_finished());
+        let read = tokio::time::timeout(std::time::Duration::from_secs(10), output.text()).await;
+        assert_eq!(read.unwrap().unwrap(), Some(text));
+        assert!(line.join().unwrap().is_ok());
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unwanted_output_closes_the_pipe() {
+        let mut child = std::process::Command::new("yes")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(Output::start(child.stdout.take().unwrap(), 4096));
+        // yes ends once nobody reads what it writes
+        let wait = tokio::task::spawn_blocking(move || child.wait());
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), wait).await;
+        assert!(!status.unwrap().unwrap().unwrap().success());
     }
 }

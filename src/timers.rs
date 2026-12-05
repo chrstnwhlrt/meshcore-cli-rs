@@ -91,6 +91,9 @@ struct Running {
 struct Inner {
     last_id: u64,
     running: BTreeMap<u64, Running>,
+    /// Tasks of timers cancelled at the end of the chat, which may still
+    /// go back to the scope there was.
+    ending: Vec<JoinHandle<Result<(), String>>>,
 }
 
 /// Why `timer_cancel` failed.
@@ -175,19 +178,39 @@ impl Timers {
         self.lock().running.remove(&id);
     }
 
-    /// Ends all timers without waiting for them (the end of the chat).
+    /// Ends all timers without waiting for them (the end of the chat);
+    /// [`Timers::end_all`] waits for their tasks.
     pub fn cancel_all(&self) {
-        let running = std::mem::take(&mut self.lock().running);
+        let mut inner = self.lock();
+        let running = std::mem::take(&mut inner.running);
         for timer in running.into_values() {
             timer.control.cancelled.send_replace(true);
+            inner.ending.push(timer.task);
         }
     }
 
-    /// Stops all timers at once (the end of the program).
+    /// Ends all timers and waits until their tasks are done (the end of
+    /// the program, where `asyncio.run` cancels the tasks and runs them to
+    /// their end): one in the middle of its line still goes back to the
+    /// scope there was. The tasks only run while this is awaited in the
+    /// commands' `LocalSet`.
+    pub async fn end_all(&self) {
+        self.cancel_all();
+        let ending = std::mem::take(&mut self.lock().ending);
+        for task in ending {
+            let _ = task.await;
+        }
+    }
+
+    /// Stops all timers at once.
     pub fn abort_all(&self) {
-        let running = std::mem::take(&mut self.lock().running);
+        let mut inner = self.lock();
+        let running = std::mem::take(&mut inner.running);
         for timer in running.into_values() {
             timer.task.abort();
+        }
+        for task in inner.ending.drain(..) {
+            task.abort();
         }
     }
 

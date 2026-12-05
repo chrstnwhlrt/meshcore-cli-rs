@@ -34,6 +34,10 @@ use crate::output::{Logger, Sink};
 /// `BlueZ` completes it alone.
 const CLOSE_WAIT: Duration = Duration::from_millis(500);
 
+/// How long the program waits at most for timers that go back to their
+/// scope when it ends; another signal ends the wait at once.
+const TIMERS_END_WAIT: Duration = Duration::from_secs(5);
+
 fn main() -> ExitCode {
     Logger::init();
     let mut argv = Vec::new();
@@ -86,8 +90,17 @@ async fn run_until_done(argv: Vec<String>) -> ExitCode {
         }
         code = timers.run_until(run(argv, &session)) => code,
     };
-    // timers end with the commands, as asyncio.run cancels their tasks
+    // timers end with the commands, as asyncio.run cancels their tasks and
+    // runs them to their end: one in the middle of its line goes back to
+    // the scope there was, so that the device does not keep the timer's
     if let Some(app) = session.get() {
+        // tasks that are ready go on first, as asyncio ends its round
+        timers.run_until(tokio::task::yield_now()).await;
+        tokio::select! {
+            () = timers.run_until(app.timers.end_all()) => {}
+            _ = signals::ending() => {}
+            () = tokio::time::sleep(TIMERS_END_WAIT) => {}
+        }
         app.timers.abort_all();
     }
     drop(timers);
