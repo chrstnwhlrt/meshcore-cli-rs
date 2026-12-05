@@ -1,5 +1,6 @@
 //! Helpers that do not depend on the device connection.
 
+pub mod alnum;
 pub mod ansi;
 pub mod json;
 pub mod printable;

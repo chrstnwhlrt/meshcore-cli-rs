@@ -627,7 +627,7 @@ mod tests {
         let mut root = CompletionTree::new();
         root.node(
             "timer",
-            CompletionTree::options(["-j", "-x", "-n", "-c", "-s", "-u"], none()),
+            CompletionTree::options(["-j", "-x", "-n", "-c", "-s", "-u", "-f"], none()),
         );
         root.node(
             "node_discover",
@@ -650,19 +650,23 @@ mod tests {
     #[test]
     fn completes_options_like_the_reference() {
         let cases: &[(&str, &str, &[&str])] = &[
-            ("timer ", "", &["-j", "-x", "-n", "-c", "-s", "-u"]),
-            ("timer -j -", "-", &["-x", "-n", "-c", "-s", "-u"]),
-            ("timer -j -x -n5 ", "", &["-c", "-s", "-u"]),
+            ("timer ", "", &["-j", "-x", "-n", "-c", "-s", "-u", "-f"]),
+            ("timer -j -", "-", &["-x", "-n", "-c", "-s", "-u", "-f"]),
+            ("timer -j -x -n5 ", "", &["-c", "-s", "-u", "-f"]),
+            ("timer -f -u ", "", &["-j", "-x", "-n", "-c", "-s"]),
+            ("timer -fu ", "", &["-j", "-x", "-n", "-c", "-s", "-u"]),
+            ("timer -u -f -", "-", &["-j", "-x", "-n", "-c", "-s"]),
+            ("timer -f", "-f", &["-f"]),
             ("timer -n", "-n", &["-n"]),
             ("timer -nab", "", &[]),
             ("timer -j 10 ", "", &[]),
-            ("timer  -j  ", "", &["-x", "-n", "-c", "-s", "-u"]),
-            ("timer\t-j ", "", &["-x", "-n", "-c", "-s", "-u"]),
-            ("timer -j\t-x ", "", &["-x", "-n", "-c", "-s", "-u"]),
+            ("timer  -j  ", "", &["-x", "-n", "-c", "-s", "-u", "-f"]),
+            ("timer\t-j ", "", &["-x", "-n", "-c", "-s", "-u", "-f"]),
+            ("timer -j\t-x ", "", &["-x", "-n", "-c", "-s", "-u", "-f"]),
             (
                 "timer -\u{e4}b -",
                 "-",
-                &["-j", "-x", "-n", "-c", "-s", "-u"],
+                &["-j", "-x", "-n", "-c", "-s", "-u", "-f"],
             ),
             (
                 "node_discover -t",

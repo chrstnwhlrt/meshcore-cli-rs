@@ -21,7 +21,7 @@ pub fn command_usage() -> String {
     let no_ble = if crate::connect::BLE {
         ""
     } else {
-        "\n BLE needs Linux and the ble feature; -a, -d, -P, -f and -T are ignored.\n"
+        "\n BLE needs Linux and the ble feature; -a, -d, -P, --pin, -f and -T are ignored.\n"
     };
     format!(
         r"
@@ -40,6 +40,7 @@ pub fn command_usage() -> String {
     -a <address>    : specifies device address (can be a name)
     -d <name>       : filter meshcore devices with name or address
     -P              : pairs with the device (asks for its PIN)
+    --pin <pin>     : pairs with the device using this pin
     -f              : connects to the first device found on retry
     -t <host>[:port]: connects via tcp/ip
     -p <port>       : specifies tcp port (default 5000)
@@ -534,7 +535,7 @@ meshcore-cli lets you attach shell processes to msgs, rxlog, chan_data or teleme
 ";
 
 /// `?timer`, `?timers` and any name with "timer" in it.
-const TIMER_HELP: &str = r"timer [-j] [-x] [-n<count>] [-c<contact>] [-s<scope>] [-u] <s> <line>: runs line every s seconds (s can be postfixed with s, m, h or d)
+const TIMER_HELP: &str = r"timer [-j] [-x] [-n<count>] [-c<contact>] [-s<scope>] [-u] [-f] <s> <line>: runs line every s seconds (s can be postfixed with s, m, h or d)
 
  * args:
   - `-j` forces json output for the timed line.
@@ -543,7 +544,7 @@ const TIMER_HELP: &str = r"timer [-j] [-x] [-n<count>] [-c<contact>] [-s<scope>]
   - `-c` sets the contact the line is run from (`~` for root).
   - `-s` sets the scope for the line, defaults to the current scope.
   - `-u` will execute the command unbuffered in case of redirection (buffering is necessary to easily print output above prompt).
-
+  - `-f` prints a message when the timer has finished.
  * `timer_cancel <n>` cancels timer number `n`
  * `timers` lists current timers
 

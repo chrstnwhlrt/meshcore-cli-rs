@@ -28,6 +28,7 @@ tokio::task_local! {
 
 /// What a timer runs, and how.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // independent flags, as in the reference's dict
 pub struct Timer {
     /// Its number (`timer_cancel <n>`).
     pub id: u64,
@@ -47,6 +48,8 @@ pub struct Timer {
     /// once (`-u`); without it, the process's output is printed when the
     /// process is done, above the prompt.
     pub stream: bool,
+    /// The end after the last run is reported (`-f`, with `-n`).
+    pub fin: bool,
     /// How many times the line runs (`-n`); `None` until it is cancelled.
     pub count: Option<u64>,
 }
@@ -251,7 +254,7 @@ pub fn describe(app: &App, timer: &Timer, remaining: Option<u64>) -> String {
     };
     format!(
         "{{\"id\": {}, \"secs\": {}, \"cmd\": {}, \"scope\": {}, \"contact\": {}, \"json\": {}, \
-         \"exec\": {}, \"stream\": {}, \"count\": {}, \"remaining\": {}}}",
+         \"exec\": {}, \"stream\": {}, \"fin\": {}, \"count\": {}, \"remaining\": {}}}",
         timer.id,
         py_float_repr(timer.secs),
         dumps(&Value::from(timer.cmd.as_str())),
@@ -260,6 +263,7 @@ pub fn describe(app: &App, timer: &Timer, remaining: Option<u64>) -> String {
         timer.json,
         timer.exec,
         timer.stream,
+        timer.fin,
         dumps(&Value::from(timer.count)),
         dumps(&Value::from(remaining))
     )
@@ -334,6 +338,9 @@ async fn run(app: Arc<App>, timer: Timer, control: Arc<Control>) -> Result<(), S
         // -n: the run counts, and the timer is gone after the last one
         if control.count_run() {
             app.timers.finish(timer.id);
+            if timer.fin {
+                crate::output::println(&format!("Timer {} finished", timer.id));
+            }
             return Ok(());
         }
     }

@@ -26,6 +26,7 @@ use std::time::Duration;
 use log::LevelFilter;
 
 use crate::app::{App, Settings, to_value, vint, vstr};
+use crate::args::Opt;
 use crate::output::{Logger, Sink};
 
 /// How long the program waits for the connection to close and the handlers
@@ -200,17 +201,18 @@ async fn parse_options(argv: &[String]) -> Result<Options, ExitCode> {
     };
     for (opt, value) in opts {
         match opt {
-            'i' => o.force_interactive = true,
-            'c' => {
+            Opt::Short('i') => o.force_interactive = true,
+            Opt::Short('c') => {
                 if value == "off" {
                     o.settings.color = false;
                 }
             }
-            'C' => o.settings.classic = !o.settings.classic,
-            'r' => o.repeater_mode = true,
-            'a' | 'd' => o.target.address = value,
-            'P' => o.target.pair = true,
-            's' => {
+            Opt::Short('C') => o.settings.classic = !o.settings.classic,
+            Opt::Short('r') => o.repeater_mode = true,
+            Opt::Short('a' | 'd') => o.target.address = value,
+            Opt::Short('P') => o.target.pin = Some(connect::Pin::Ask),
+            Opt::Long("pin") => o.target.pin = Some(connect::Pin::Given(value)),
+            Opt::Short('s') => {
                 let spec = args::parse_serial_spec(&value);
                 for error in &spec.errors {
                     log::error!("{error}");
@@ -227,45 +229,47 @@ async fn parse_options(argv: &[String]) -> Result<Options, ExitCode> {
                 }
                 o.target.serial_port = Some(spec.port);
             }
-            'b' => o.target.baudrate = int_option(&value)?,
+            Opt::Short('b') => o.target.baudrate = int_option(&value)?,
             // host:port with exactly one colon, so an IPv6 address stays whole
-            't' => match value.split_once(':') {
+            Opt::Short('t') => match value.split_once(':') {
                 Some((host, port)) if !port.contains(':') => {
                     o.target.hostname = Some(host.to_string());
                     o.target.port_text = Some(port.to_string());
                 }
                 _ => o.target.hostname = Some(value),
             },
-            'p' => {
+            Opt::Short('p') => {
                 o.target.port = int_option(&value)?;
                 o.target.port_text = None;
             }
-            'j' => {
+            Opt::Short('j') => {
                 o.json = true;
                 o.settings.json_msgs = true;
             }
-            'D' => o.debug = true,
-            'h' => {
+            Opt::Short('D') => o.debug = true,
+            Opt::Short('h') => {
                 output::println(&help::usage());
                 return Err(ExitCode::SUCCESS);
             }
-            'T' => o.target.scan_timeout = duration_option(&value)?,
-            'v' => {
+            Opt::Short('T') => o.target.scan_timeout = duration_option(&value)?,
+            Opt::Short('v') => {
                 output::println(&help::version());
                 return Err(ExitCode::SUCCESS);
             }
-            'f' => o.target.first_device = true,
-            'q' => o.quiet = true,
-            'l' => {
+            Opt::Short('f') => o.target.first_device = true,
+            Opt::Short('q') => o.quiet = true,
+            Opt::Short('l') => {
                 connect::list_devices(o.target.scan_timeout, o.repeater_mode).await;
                 return Err(ExitCode::SUCCESS);
             }
-            'S' => match connect::select_device(o.target.scan_timeout, o.repeater_mode).await {
-                Some(connect::Selection::Ble(address)) => o.target.address = address,
-                Some(connect::Selection::Serial(port)) => o.target.serial_port = Some(port),
-                None => return Err(ExitCode::SUCCESS),
-            },
-            _ => {}
+            Opt::Short('S') => {
+                match connect::select_device(o.target.scan_timeout, o.repeater_mode).await {
+                    Some(connect::Selection::Ble(address)) => o.target.address = address,
+                    Some(connect::Selection::Serial(port)) => o.target.serial_port = Some(port),
+                    None => return Err(ExitCode::SUCCESS),
+                }
+            }
+            Opt::Short(_) | Opt::Long(_) => {}
         }
     }
     Ok(o)

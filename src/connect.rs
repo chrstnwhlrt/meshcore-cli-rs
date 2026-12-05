@@ -32,12 +32,21 @@ pub struct Target {
     pub dtr: Option<bool>,
     /// Forced RTS level.
     pub rts: Option<bool>,
-    /// Pair with the device, asking for its PIN (`-P`).
-    pub pair: bool,
+    /// Pair with the device (`-P` or `--pin`, the last one given).
+    pub pin: Option<Pin>,
     /// Take the first device found when connecting fails (`-f`).
     pub first_device: bool,
     /// BLE scan time in seconds (`-T`).
     pub scan_timeout: f64,
+}
+
+/// Where the PIN to pair with comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pin {
+    /// Asked for in the terminal (`-P`).
+    Ask,
+    /// Given on the command line (`--pin`), checked when connecting.
+    Given(String),
 }
 
 /// A serial port with the description shown by `-l` and `-S`.
@@ -729,22 +738,41 @@ async fn ask_pin() -> Option<u32> {
         log::info!("Canceled");
         return None;
     };
-    let pin = text.trim().parse::<u32>().ok();
+    let pin = pin_digits(text.trim());
     if pin.is_none() {
-        log::error!("The PIN has to be a number");
+        log::error!("The PIN has to be 1 to 6 digits");
+    }
+    pin
+}
+
+/// A PIN of 1 to 6 digits, as the reference's library takes it.
+#[cfg(all(feature = "ble", target_os = "linux"))]
+fn pin_digits(text: &str) -> Option<u32> {
+    let digits = (1..=6).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
+    digits.then(|| text.parse().ok()).flatten()
+}
+
+/// Reads the PIN given with `--pin`: 1 to 6 digits, as the reference's
+/// library checks it when connecting. Anything else ends the program with
+/// its error, without the traceback.
+#[cfg(all(feature = "ble", target_os = "linux"))]
+fn given_pin(text: &str) -> Option<u32> {
+    let pin = pin_digits(text);
+    if pin.is_none() {
+        output::println("Error: BLE PIN must be 1 to 6 digits");
     }
     pin
 }
 
 /// Reports a failure that connecting again would not change: another
 /// program on this computer uses the device, pairing failed (wrong PIN, or
-/// the device needs its PIN and none was given with `-P`), or a setting is
-/// invalid (a PIN of more than six digits).
+/// the device needs its PIN and none was given with `-P` or `--pin`), or a
+/// setting is invalid.
 #[cfg(all(feature = "ble", target_os = "linux"))]
 fn give_up(error: &meshcore::Error, pin_given: bool) -> Option<MeshCore> {
     log::error!("Can't connect to node, {error}");
     if matches!(error, meshcore::Error::PairingFailed(_)) && !pin_given {
-        log::error!("To pair with the device, use -P option.");
+        log::error!("To pair with the device, use -P or --pin.");
     }
     None
 }
@@ -760,11 +788,12 @@ async fn connect_ble(target: &Target) -> Option<MeshCore> {
         address = device.address;
         scanned = true;
     }
-    // asked once the device is known, so it is not typed in vain
-    let pin = if target.pair {
-        Some(ask_pin().await?)
-    } else {
-        None
+    // asked once the device is known, so it is not typed in vain; a given
+    // PIN is checked here, where the reference's library checks it
+    let pin = match &target.pin {
+        None => None,
+        Some(Pin::Ask) => Some(ask_pin().await?),
+        Some(Pin::Given(text)) => Some(given_pin(text)?),
     };
     // -T only applies to the scans above; an address BlueZ does not know
     // yet is searched for as long as the library's default (10 s), as
@@ -840,6 +869,27 @@ mod tests {
         BleEntry {
             address: address.to_string(),
             name: name.to_string(),
+        }
+    }
+
+    /// `re.fullmatch(r"[0-9]{1,6}", pin)` of the reference's library.
+    #[test]
+    fn pins_of_one_to_six_digits() {
+        assert_eq!(pin_digits("0"), Some(0));
+        assert_eq!(pin_digits("000123"), Some(123));
+        assert_eq!(pin_digits("999999"), Some(999_999));
+        for bad in [
+            "",
+            "1234567",
+            "-1",
+            "+1",
+            " 1",
+            "1 ",
+            "12a",
+            "\u{661}\u{662}",
+            "\u{b2}",
+        ] {
+            assert_eq!(pin_digits(bad), None, "{bad:?}");
         }
     }
 

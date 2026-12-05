@@ -641,9 +641,13 @@ pub async fn process_redirected_line(
     let (contact, scope) = (nav.contact.clone(), nav.scope.clone());
     let unchanged = move || -> LineResult { Ok((contact.clone(), scope.clone(), true)) };
 
-    // an alias, also behind a redirection or in a timer's line
+    // an alias, also behind a redirection or in a timer's line; its name
+    // starts with a letter or digit, so "@[user] hi" stays a message
     let expanded;
-    let line = if line.starts_with('@') && line.len() > 1 {
+    let line = if line
+        .strip_prefix('@')
+        .is_some_and(crate::util::alnum::starts_alnum)
+    {
         match expand_alias(app, nav.contact.as_ref(), line) {
             Ok(text) => {
                 expanded = text;

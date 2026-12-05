@@ -95,6 +95,9 @@ pub fn alias(c: &mut Ctx<'_>) -> CmdResult {
         let mut state = c.app.state();
         if value.is_empty() {
             state.remove_alias(&key);
+        } else if !crate::util::alnum::starts_alnum(&key) {
+            // "@" and such a name would not be taken as the alias
+            log::error!("Alias key must start with a letter or digit");
         } else {
             state.set_alias(&key, &value);
         }
@@ -241,7 +244,7 @@ fn run_count(text: &str) -> Result<Option<u64>, CmdError> {
     Ok(u64::try_from(number).ok().filter(|&n| n > 0))
 }
 
-/// `timer [-j] [-x] [-n<count>] [-c<contact>] [-s<scope>] [-u] <secs>
+/// `timer [-j] [-x] [-n<count>] [-c<contact>] [-s<scope>] [-u] [-f] <secs>
 /// <line>`: runs the line every few seconds.
 pub async fn timer(c: &mut Ctx<'_>) -> CmdResult {
     let mut argnum = 2;
@@ -252,6 +255,8 @@ pub async fn timer(c: &mut Ctx<'_>) -> CmdResult {
     let mut count = None;
     let mut exec = false;
     let mut stream = false;
+    // -f: the end after the last run is reported
+    let mut fin = false;
     let mut valid = true;
     let mut pos = 1;
     while let Some(option) = super::next_option(&c.cmds[pos..])? {
@@ -286,6 +291,9 @@ pub async fn timer(c: &mut Ctx<'_>) -> CmdResult {
         if option.starts_with("-u") {
             stream = true;
         }
+        if option.starts_with("-f") {
+            fin = true;
+        }
         if let Some(value) = option.strip_prefix("-s") {
             scope = value.to_string();
         }
@@ -304,6 +312,7 @@ pub async fn timer(c: &mut Ctx<'_>) -> CmdResult {
             json,
             exec,
             stream,
+            fin,
             count,
         };
         let text = if c.json {

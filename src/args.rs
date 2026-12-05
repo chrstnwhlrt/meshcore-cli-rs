@@ -1,10 +1,13 @@
 //! Command line arguments, parsed like Python's `getopt.getopt`.
 //!
-//! The reference uses `getopt.getopt(argv, "a:d:s:ht:p:b:fjDhvSlT:Pc:Crqi")`:
-//! short options may be combined (`-jD`), an option argument is either the
-//! rest of the word (`-s/dev/ttyUSB0`) or the next word, and parsing stops at
-//! the first word that is not an option. Everything after that is the list
-//! of commands, which keep their own dash options (`msg -a Bob hi`).
+//! The reference uses
+//! `getopt.getopt(argv, "a:d:s:ht:p:b:fjDhvSlT:Pc:Crqi", ["pin="])`: short
+//! options may be combined (`-jD`), an option argument is either the rest of
+//! the word (`-s/dev/ttyUSB0`) or the next word, and parsing stops at the
+//! first word that is not an option. A long option takes its argument after
+//! `=` or as the next word, and any start of its name will do (`--pi 1234`).
+//! Everything after the options is the list of commands, which keep their
+//! own dash options (`msg -a Bob hi`).
 
 use std::fmt;
 
@@ -12,6 +15,18 @@ use std::fmt;
 const WITH_ARGUMENT: &[char] = &['a', 'd', 's', 't', 'p', 'b', 'T', 'c'];
 /// Option letters without argument.
 const FLAGS: &[char] = &['h', 'f', 'j', 'D', 'v', 'S', 'l', 'P', 'C', 'r', 'q', 'i'];
+/// Long options, with `=` when they take an argument; none takes an
+/// optional one (`=?`).
+const LONG_OPTIONS: &[&str] = &["pin="];
+
+/// An option as getopt gives it: a letter (`-a`) or a long name (`--pin`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opt {
+    /// `-a`.
+    Short(char),
+    /// `--pin`, by its full name.
+    Long(&'static str),
+}
 
 /// A parsing error, worded like Python's `GetoptError`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,8 +40,8 @@ impl fmt::Display for GetoptError {
 
 impl std::error::Error for GetoptError {}
 
-/// Parsed options (letter and argument, in order) and remaining arguments.
-pub type Parsed = (Vec<(char, String)>, Vec<String>);
+/// Parsed options (option and argument, in order) and remaining arguments.
+pub type Parsed = (Vec<(Opt, String)>, Vec<String>);
 
 /// Parses `argv` into options (in order) and the remaining arguments.
 ///
@@ -45,8 +60,30 @@ pub fn getopt(argv: &[String]) -> Result<Parsed, GetoptError> {
         if !arg.starts_with('-') || arg == "-" {
             break;
         }
-        if arg.starts_with("--") {
-            return Err(GetoptError(format!("option {arg} not recognized")));
+        if let Some(long) = arg.strip_prefix("--") {
+            // do_longs: the argument after "=", else the next word
+            let (name, mut value) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value.to_string())),
+                None => (long, None),
+            };
+            let (with_argument, name) = long_has_args(name)?;
+            if with_argument {
+                if value.is_none() {
+                    i += 1;
+                    let next = argv
+                        .get(i)
+                        .cloned()
+                        .ok_or_else(|| GetoptError(format!("option --{name} requires argument")))?;
+                    value = Some(next);
+                }
+            } else if value.is_some() {
+                return Err(GetoptError(format!(
+                    "option --{name} must not have an argument"
+                )));
+            }
+            opts.push((Opt::Long(name), value.unwrap_or_default()));
+            i += 1;
+            continue;
         }
         let letters: Vec<char> = arg[1..].chars().collect();
         let mut j = 0;
@@ -62,10 +99,10 @@ pub fn getopt(argv: &[String]) -> Result<Parsed, GetoptError> {
                 } else {
                     rest
                 };
-                opts.push((letter, value));
+                opts.push((Opt::Short(letter), value));
                 break;
             } else if FLAGS.contains(&letter) {
-                opts.push((letter, String::new()));
+                opts.push((Opt::Short(letter), String::new()));
                 j += 1;
             } else {
                 return Err(GetoptError(format!("option -{letter} not recognized")));
@@ -74,6 +111,35 @@ pub fn getopt(argv: &[String]) -> Result<Parsed, GetoptError> {
         i += 1;
     }
     Ok((opts, argv[i.min(argv.len())..].to_vec()))
+}
+
+/// Python's `long_has_args`: whether the long option that `name` starts
+/// takes an argument, and its full name.
+fn long_has_args(name: &str) -> Result<(bool, &'static str), GetoptError> {
+    let possibilities: Vec<&'static str> = LONG_OPTIONS
+        .iter()
+        .copied()
+        .filter(|option| option.starts_with(name))
+        .collect();
+    if possibilities.is_empty() {
+        return Err(GetoptError(format!("option --{name} not recognized")));
+    }
+    if let Some(exact) = possibilities.iter().find(|&&option| option == name) {
+        return Ok((false, exact));
+    }
+    if let Some(exact) = possibilities
+        .iter()
+        .find_map(|option| option.strip_suffix('=').filter(|&full| full == name))
+    {
+        return Ok((true, exact));
+    }
+    let [only] = possibilities[..] else {
+        return Err(GetoptError(format!("option --{name} not a unique prefix")));
+    };
+    Ok(match only.strip_suffix('=') {
+        Some(full) => (true, full),
+        None => (false, only),
+    })
 }
 
 /// Serial port options given as `-s <port>:rts=..,dtr=..,baud=..`.
@@ -144,10 +210,10 @@ mod tests {
         assert_eq!(
             opts,
             vec![
-                ('j', String::new()),
-                ('D', String::new()),
-                ('s', "/dev/ttyUSB0".to_string()),
-                ('b', "9600".to_string())
+                (Opt::Short('j'), String::new()),
+                (Opt::Short('D'), String::new()),
+                (Opt::Short('s'), "/dev/ttyUSB0".to_string()),
+                (Opt::Short('b'), "9600".to_string())
             ]
         );
         assert_eq!(rest, v(&["infos"]));
@@ -156,7 +222,7 @@ mod tests {
     #[test]
     fn stops_at_first_command() {
         let (opts, rest) = getopt(&v(&["-s", "x", "msg", "-a", "Bob", "hi"])).unwrap();
-        assert_eq!(opts, vec![('s', "x".to_string())]);
+        assert_eq!(opts, vec![(Opt::Short('s'), "x".to_string())]);
         assert_eq!(rest, v(&["msg", "-a", "Bob", "hi"]));
     }
 
@@ -165,7 +231,10 @@ mod tests {
         let (opts, rest) = getopt(&v(&["-js", "/dev/ttyACM0"])).unwrap();
         assert_eq!(
             opts,
-            vec![('j', String::new()), ('s', "/dev/ttyACM0".to_string())]
+            vec![
+                (Opt::Short('j'), String::new()),
+                (Opt::Short('s'), "/dev/ttyACM0".to_string())
+            ]
         );
         assert_eq!(rest, Vec::<String>::new());
     }
@@ -173,7 +242,7 @@ mod tests {
     #[test]
     fn double_dash_ends_options() {
         let (opts, rest) = getopt(&v(&["-i", "--", "-x"])).unwrap();
-        assert_eq!(opts, vec![('i', String::new())]);
+        assert_eq!(opts, vec![(Opt::Short('i'), String::new())]);
         assert_eq!(rest, v(&["-x"]));
     }
 
@@ -191,6 +260,53 @@ mod tests {
             getopt(&v(&["--long"])).unwrap_err().0,
             "option --long not recognized"
         );
+        // the name before "=", as Python reports it
+        assert_eq!(
+            getopt(&v(&["--long=5"])).unwrap_err().0,
+            "option --long not recognized"
+        );
+        assert_eq!(
+            getopt(&v(&["--pinx", "1"])).unwrap_err().0,
+            "option --pinx not recognized"
+        );
+        assert_eq!(
+            getopt(&v(&["-j", "--pi"])).unwrap_err().0,
+            "option --pin requires argument"
+        );
+        assert_eq!(
+            getopt(&v(&["---"])).unwrap_err().0,
+            "option --- not recognized"
+        );
+    }
+
+    #[test]
+    fn long_option_like_python() {
+        let pin = |value: &str| (Opt::Long("pin"), value.to_string());
+        for (argv, value) in [
+            (&["--pin", "123456"][..], "123456"),
+            (&["--pin=123456"][..], "123456"),
+            (&["--p", "12"][..], "12"),
+            (&["--pi=1=2"][..], "1=2"),
+            (&["--pin="][..], ""),
+            (&["--pin", "-j"][..], "-j"),
+            // an empty name is a start of every long name
+            (&["--=7"][..], "7"),
+        ] {
+            let (opts, rest) = getopt(&v(argv)).unwrap();
+            assert_eq!(opts, vec![pin(value)], "{argv:?}");
+            assert!(rest.is_empty(), "{argv:?}");
+        }
+        let (opts, rest) = getopt(&v(&["-P", "--pin", "1", "-js", "x", "infos"])).unwrap();
+        assert_eq!(
+            opts,
+            vec![
+                (Opt::Short('P'), String::new()),
+                pin("1"),
+                (Opt::Short('j'), String::new()),
+                (Opt::Short('s'), "x".to_string()),
+            ]
+        );
+        assert_eq!(rest, v(&["infos"]));
     }
 
     #[test]

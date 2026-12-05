@@ -241,7 +241,10 @@ fn root_commands(
         leaves(&["rxlog", "msgs", "chan_data", "telemetry"]),
     );
     add_leaves(&mut root, &["handler_detach", "handlers"]);
-    root.node("timer", options(&["-j", "-x", "-n", "-c", "-s", "-u"]));
+    root.node(
+        "timer",
+        options(&["-j", "-x", "-n", "-c", "-s", "-u", "-f"]),
+    );
     add_leaves(&mut root, &["timer_cancel", "timers"]);
     for key in [
         "login",
@@ -358,7 +361,7 @@ fn contact_commands() -> CompletionTree {
         "req_binary",
         "forget_password",
     ]);
-    tree.node("timer", options(&["-j", "-x", "-n", "-s", "-u"]));
+    tree.node("timer", options(&["-j", "-x", "-n", "-s", "-u", "-f"]));
     tree
 }
 
