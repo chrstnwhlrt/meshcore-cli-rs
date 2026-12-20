@@ -11,6 +11,7 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
@@ -97,6 +98,11 @@ pub fn hidden(app: &App, key: Option<&str>) -> bool {
     state.unread.current.as_deref() != Some(key) && (focus || state.unread.muted.contains(key))
 }
 
+/// Held while the files and the counts are read or changed. The event task
+/// may hold back a message while a command reads or shows them, which the
+/// reference's single thread never does.
+static FILES: Mutex<()> = Mutex::new(());
+
 /// The directory of the held back messages (`unread_dir`), with the slash
 /// at the end that the reference's messages show.
 fn unread_dir(app: &App) -> String {
@@ -135,6 +141,7 @@ fn read_lines(path: &std::path::Path, shown: &str) -> Result<Vec<String>, String
 
 /// Reads the counts from the files, when they were not read yet or
 /// `reload` asks for it (`unread_counts`): the lines that are not blank.
+/// The caller holds [`FILES`].
 fn load_counts(app: &App, reload: bool) -> Result<(), String> {
     if !reload && app.state().unread.counts.is_some() {
         return Ok(());
@@ -168,6 +175,7 @@ fn set_count(counts: &mut Vec<(String, usize)>, key: &str, count: usize) {
 /// The text of the `OSError` or `UnicodeDecodeError` that the reference
 /// raises, from reading the counts or writing the file.
 fn store(app: &App, key: &str, payload: &Value) -> Result<(), String> {
+    let _files = crate::util::lock(&FILES);
     // read before writing, so the new message is not counted twice
     load_counts(app, false)?;
     let dir = unread_dir(app);
@@ -224,15 +232,10 @@ fn py_type(value: &Value) -> &'static str {
     }
 }
 
-/// Shows the stored messages whose key is no longer hidden and removes
-/// their files (`flush_unread`). The messages of all such files are shown
-/// together, by the time they were sent.
-///
-/// # Errors
-///
-/// The exception the reference raises for a file that cannot be read,
-/// parsed or removed, or for a message that is no object.
-pub async fn flush(app: &App, json: bool) -> Result<String, String> {
+/// Reads and removes the files whose key is no longer hidden; their
+/// messages in the order of the files and lines.
+fn take_unhidden(app: &App) -> Result<Vec<Value>, String> {
+    let _files = crate::util::lock(&FILES);
     let dir = unread_dir(app);
     load_counts(app, false)?;
     let mut messages: Vec<Value> = Vec::new();
@@ -252,6 +255,19 @@ pub async fn flush(app: &App, json: bool) -> Result<String, String> {
             counts.retain(|(k, _)| k != key);
         }
     }
+    Ok(messages)
+}
+
+/// Shows the stored messages whose key is no longer hidden and removes
+/// their files (`flush_unread`). The messages of all such files are shown
+/// together, by the time they were sent.
+///
+/// # Errors
+///
+/// The exception the reference raises for a file that cannot be read,
+/// parsed or removed, or for a message that is no object.
+pub async fn flush(app: &App, json: bool) -> Result<String, String> {
+    let messages = take_unhidden(app)?;
     // msgs.sort(key=lambda m: m.get("sender_timestamp", 0)), stable
     let mut sorted = Vec::with_capacity(messages.len());
     for message in messages {
@@ -452,7 +468,11 @@ pub async fn unread(c: &mut Ctx<'_>) -> CmdResult {
     let _ = c.app.mc.ensure_contacts(false).await;
     c.app.channels(false).await;
     // an explicit command reads the files again
-    load_counts(c.app, true).map_err(CmdError::Failed)?;
+    {
+        let _files = crate::util::lock(&FILES);
+        load_counts(c.app, true)
+    }
+    .map_err(CmdError::Failed)?;
     let counts = c.app.state().unread.counts.clone().unwrap_or_default();
     let focus = c.app.settings().focus;
     let keys: Vec<String> = if focus {
