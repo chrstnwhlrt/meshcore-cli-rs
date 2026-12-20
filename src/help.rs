@@ -92,6 +92,13 @@ pub fn command_help() -> &'static str {
     trywait_msg <secs>     : wait at most secs for a message        wmt
     sync_msgs              : gets all unread msgs from the node     sm
     msgs_subscribe         : display msgs as they arrive            ms
+    mute [contact|chan]    : hide its msgs, kept until unmute or "to"
+                             without arg, lists muted contacts/channels
+    unmute [contact|chan]  : display kept msgs and stop muting
+                             without arg, unmutes all
+    focus                  : only show msgs of current contact
+    unfocus                : show msgs for all unmuted contacts
+    unread                 : gets unread message number for muted ct
     get_channels           : prints all channel info                gc
     get_channel <n>        : get info for channel (by number or name)
     set_channel n nm [k]   : set channel info (nb, name, key)
@@ -247,6 +254,7 @@ const GET_HELP: &str = r"Gets parameters from node
     tx                 : tx power
     private_key        : private key of the node
     print_snr          : snr display in messages
+    focus              : focus mode (on/off)
     print_adverts      : display adverts as they come
     print_new_contacts : display new pending contacts when available
     print_path_updates : display path updates as they come
@@ -287,6 +295,7 @@ const SET_HELP: &str = r#"Available parameters :
   display:
     print_timestamp <on/off/fmt>: toggle printing of timestamp, can be strftime format
     print_snr <on/off>          : toggle snr display in messages
+    focus <on/off/1/0/toggle>   : only show msgs of current contact
     print_adverts <on/off>      : display adverts as they come
     print_new_contacts <on/off> : display new pending contacts when available
     print_path_updates <on/off> : display path updates as they come

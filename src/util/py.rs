@@ -46,6 +46,29 @@ pub fn split(text: &str) -> impl Iterator<Item = &str> {
     text.split(is_space).filter(|word| !word.is_empty())
 }
 
+/// Python's `str.split(None, maxsplit)`: at most `maxsplit` words split off
+/// at runs of white space, then the rest without its leading white space
+/// as the last word.
+#[must_use]
+pub fn split_max(text: &str, maxsplit: usize) -> Vec<&str> {
+    let mut words = Vec::new();
+    let mut rest = text;
+    for _ in 0..maxsplit {
+        rest = lstrip(rest);
+        if rest.is_empty() {
+            return words;
+        }
+        let end = rest.find(is_space).unwrap_or(rest.len());
+        words.push(&rest[..end]);
+        rest = &rest[end..];
+    }
+    rest = lstrip(rest);
+    if !rest.is_empty() {
+        words.push(rest);
+    }
+    words
+}
+
 /// The lines of a file Python reads in text mode, without their ends:
 /// universal newlines end a line at `\n`, `\r\n` and a lone `\r`.
 pub fn lines(text: &str) -> impl Iterator<Item = &str> {
@@ -205,6 +228,51 @@ pub fn os_error(error: &std::io::Error, filename: Option<&str>) -> String {
         ),
         None => format!("[Errno {errno}] {strerror}"),
     }
+}
+
+/// `os.path.split` on a POSIX path: the part after the last slash, and the
+/// part before it without its trailing slashes (unless it is all slashes).
+fn path_split(path: &str) -> (&str, &str) {
+    let cut = path.rfind('/').map_or(0, |i| i + 1);
+    let (head, tail) = path.split_at(cut);
+    if !head.is_empty() && head.chars().any(|c| c != '/') {
+        (head.trim_end_matches('/'), tail)
+    } else {
+        (head, tail)
+    }
+}
+
+/// `os.makedirs(name, exist_ok=True)`: the missing directories one by
+/// one, so that an error names the one that could not be made.
+fn makedirs_inner(name: &str) -> Result<(), (std::io::Error, String)> {
+    let (mut head, mut tail) = path_split(name);
+    if tail.is_empty() {
+        (head, tail) = path_split(head);
+    }
+    if !head.is_empty() && !tail.is_empty() && !std::path::Path::new(head).exists() {
+        match makedirs_inner(head) {
+            Err((e, _)) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+            Ok(()) => {}
+        }
+        if tail == "." {
+            return Ok(());
+        }
+    }
+    match std::fs::create_dir(name) {
+        Err(_) if std::path::Path::new(name).is_dir() => Ok(()),
+        Err(e) => Err((e, name.to_string())),
+        Ok(()) => Ok(()),
+    }
+}
+
+/// Python's `os.makedirs(name, exist_ok=True)`.
+///
+/// # Errors
+///
+/// The text of the `OSError`, naming the directory that could not be made.
+pub fn makedirs(name: &str) -> Result<(), String> {
+    makedirs_inner(name).map_err(|(e, failed)| os_error(&e, Some(&failed)))
 }
 
 /// How Python reads a text file.

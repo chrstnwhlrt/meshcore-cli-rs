@@ -16,7 +16,7 @@ It is a port of [meshcore-cli](https://github.com/meshcore-dev/meshcore-cli), th
 
 ## Status
 
-The port follows meshcore-cli 1.6.15 (`f666fd0` from 2026-12-05), with meshcore_py 2.3.23 as the reference for the protocol.
+The port follows meshcore-cli 1.6.18 (`d99ad1b` from 2026-12-14), with meshcore_py 2.3.23 as the reference for the protocol. The reference asks for meshcore_py 2.3.24 since 1.6.16, which only changes how meshcore_py connects over BLE.
 
 Devices are reached over a serial port (USB), TCP or BLE. BLE goes through BlueZ and is available on Linux only (feature `ble`, on by default); on other systems the BLE options are accepted and ignored.
 
@@ -129,9 +129,19 @@ Chat mode starts when no command is given, with `-i`, or when the last argument 
 | `> file <line>`, `>> file <line>` | write or append the output to a file |
 | `\|<command> <line>` | send the output to a shell command |
 | `<key\| <command> <line>` | run the command and put its output in place of `{key}` in the line (`<\|` for `{}`) |
+| `<p,q\| <command> <line>` | the same with one field of the output for each name, split at white space, the last one gets the rest; several `{}` or `{0}`, `{1}` after `<\|` split it too |
+| `<p,q;<sep>\| <command> <line>` | the same, split at `<sep>` (any text without `\|`), empty fields stay |
 | `a \| b` | run `a`, then `b` |
 
+The output of a `<|` command, the arguments of an alias and the contact name an alias gets with `{c}` are never read as part of the line: quotes, `|`, `>` or `$$` in them stay text. Such a value can be an argument of a command, a message or a destination, but not a command, the program of `|`, `<|` or `handler_attach`, or the text of an alias, which is refused with an error.
+
+`add_known_scopes <scope>,<scope>` names flood scopes to recognise in received packets (`#` is added where it is missing). Channel messages that came in one of them then carry its name, and `set print_scope on` shows it after the path, as in `#test (1,#hansemesh): hi`.
+
 Tab completes commands, contacts and parameters. The history is kept in `~/.config/meshcore/history`, in the same format as the Python CLI, so both share it. `quit`, `q` or Ctrl+D leave chat mode.
+
+### Muting
+
+`mute <contact|channel>` holds back the messages of a contact or channel, `mute` alone lists the muted ones. `focus` holds back the messages of all but the current destination of the chat, `unfocus` ends that. `unmute <contact|channel>`, `unmute` for all, `unfocus` or going to the destination with `to` show the held back messages in the order they were sent. `unread` lists what is held back, and the prompt starts with the number of messages held back, with `F` in focus mode (`[F/3]`). `set focus on|off|toggle` switches the focus mode too, `get focus` shows it. The messages wait in `~/.config/meshcore/<node name>.unread/`, also after the program ended; chat mode shows the ones that are not hidden any more when it starts.
 
 ### Handlers
 
@@ -171,7 +181,7 @@ Besides the commands of the repeater firmware, the console knows `clock sync` (a
 
 ## Configuration
 
-Everything lives in `~/.config/meshcore/` on all platforms. Files are only written when that directory exists (`mkdir -p ~/.config/meshcore`).
+Everything lives in `~/.config/meshcore/` on all platforms. Files are only written when that directory exists (`mkdir -p ~/.config/meshcore`), apart from the messages `mute` and `focus` hold back.
 
 | File | Content |
 |------|---------|
@@ -181,6 +191,7 @@ Everything lives in `~/.config/meshcore/` on all platforms. Files are only writt
 | `<node name>.msgs` | received and sent messages, one JSON object per line |
 | `<public key>.pass` | password saved by `login` in chat mode, removed by `forget_password` (`fp`) |
 | `scopes` | flood scope per channel, one `<channel name> <scope>` per line |
+| `<node name>.unread/` | messages held back by `mute` and `focus`, one file of JSON lines per contact or channel; made when needed, also without `~/.config/meshcore` |
 | `default_address` | address of the last BLE device, used when no device is given |
 
 `alias <name> <value>` takes only names that start with a letter or digit, since `@` before anything else calls no alias: `@[user] hi` in the chat stays a message. `aliases_load <file>` reads aliases from a JSON object of names and values.
@@ -195,7 +206,7 @@ Fixed in this port, where the reference fails or prints wrong data:
 - `req_binary` calls a function meshcore_py does not have; here it sends the request and prints the answer.
 - `sub_telemetry` sends the min deltas in the layout the sensor reads them with, as meshcore-rs encodes them: humidity in two bytes of 0.1 %, and each value rounded to the type's step, where meshcore_py uses pycayennelpp's table and cuts off the rest. A value this layout cannot hold is refused with the reason, such as a temperature beyond 3276.7 °C, which the reference sends wrapped around. A sensor's answer cut short prints `None` after an error line, where the reference prints what the bytes there give. `NaN` and the infinities in JSON min deltas count as `null`, which Python reads as numbers. The meshcore-rs README lists the details.
 - A trace to a contact (`trace` and `dtrace` in chat mode) uses the path hash size of the contact instead of the node setting, and 3-byte hashes are no longer reversed twice.
-- `sync_msgs` does not stop at hidden channel data, `apply_to ... send` no longer changes the text for the following contacts, and the completion of sensor commands no longer changes the one of repeaters.
+- `apply_to ... send` no longer changes the text for the following contacts, and the completion of sensor commands no longer changes the one of repeaters.
 - `node_discover` collects every answer. The reference waits anew after each answer and can miss one that arrives right after it. It also checks for known contacts before loading them, so on the command line `add_discovered -a` adds known repeaters again under their key prefix; here the contacts are loaded first.
 - Repeater mode keeps the case of file names and takes the rest of the line as the name, so it may contain spaces; the reference lowercases the name and takes only one word. It also does not crash when the port cannot be opened.
 - A repeater mode script that runs another script goes on after it. The reference always stops it there with "Error during script execution, exiting", even when the inner script ran without error.
@@ -234,7 +245,7 @@ Behaves differently on purpose:
 - Whole numbers beyond 64 bits are refused with "int too big to convert". Python reads them and fails only when it packs them for the device, partly with another message, or takes them as they are, for example as a retry count or the count of `timer -n`.
 - There is no search for companions on the network over mDNS, which the reference does with zeroconf since 1.6.13: `-l` and `-S` list no TCP devices, and `-t` with a name it cannot connect to reports the error instead of looking the name up over mDNS.
 - `-D` keeps debug logging with `-j` and `-q`; the reference switches back to errors only once it is connected.
-- Wrong options, failed connections (in repeater mode also one that breaks later) and init scripts that cannot be read end with exit code 1 and the message of the reference; the reference ends with 0, after a failed serial connection or script also with a Python traceback. Output that cannot be written, on a full disk or into a pipe nobody reads any more, ends the commands with exit code 1 as well; the reference ends them with 120.
+- Wrong options, failed connections (in repeater mode also one that breaks later), init scripts that cannot be read and held back messages chat mode cannot read or remove end with exit code 1 and the message of the reference; the reference ends with 0, after a failed serial connection, script or held back message also with a Python traceback. Output that cannot be written, on a full disk or into a pipe nobody reads any more, ends the commands with exit code 1 as well; the reference ends them with 120.
 - Local time uses the zone the C library of the reference reads from `TZ`, a file first, also under `posix/` or with `./` in its path. A zone name in another case, or one that exists only outside `/usr/share/zoneinfo` while `TZDIR` is unset (as on NixOS), is still found, where glibc uses UTC. The leap seconds of `right/` zones are not counted, and a POSIX rule with an offset beyond 24 hours gives UTC; glibc takes 24 hours there.
 - A command line argument that is not UTF-8 is refused before anything runs. The reference takes it, and commands that send it fail. Such a line in chat mode or the repeater console is reported and skipped; the reference reads it as text it cannot send.
 - When the program ends, handlers get the events still queued for them and half a second to finish, and what they print then is shown. The reference kills them at once, so events they have not processed yet are lost.

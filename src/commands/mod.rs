@@ -21,6 +21,7 @@ use serde_json::Value;
 
 use crate::app::App;
 use crate::output::Sink;
+use crate::util::external;
 use crate::util::json::{dumps, dumps_indent};
 
 pub use contacts::contact_path_str;
@@ -91,8 +92,11 @@ pub type CmdResult = Result<usize, CmdError>;
 pub struct Ctx<'a> {
     /// Application state.
     pub app: &'a Arc<App>,
-    /// The command word and all following words.
+    /// The command word and all following words, external values in place.
     pub cmds: &'a [String],
+    /// The same words as they came, external values still as tokens
+    /// ([`crate::util::external`]), for the commands that keep them.
+    pub raw: &'a [String],
     /// Json output requested.
     pub json: bool,
     /// Line terminator for results.
@@ -110,6 +114,11 @@ impl Ctx<'_> {
     /// Argument `i` (0 is the command itself).
     pub fn arg(&self, i: usize) -> Result<&str, CmdError> {
         self.cmds.get(i).map(String::as_str).ok_or(CmdError::Params)
+    }
+
+    /// Argument `i` as it came, an external value still as its token.
+    pub fn raw_arg(&self, i: usize) -> Result<&str, CmdError> {
+        self.raw.get(i).map(String::as_str).ok_or(CmdError::Params)
     }
 
     /// True if argument `i` exists.
@@ -175,14 +184,25 @@ enum Next {
     Unknown,
 }
 
-/// Runs the first command of `cmds` (`next_cmd`).
+/// Runs the first command of `raw` (`next_cmd`). The words get their
+/// external values back here, and the command word may not be one.
 async fn next_cmd(
     app: &Arc<App>,
-    cmds: &[String],
+    raw: &[String],
     json: bool,
     sink: &mut Sink,
     end: &str,
 ) -> (Next, String) {
+    let expanded: Vec<String> = raw.iter().map(|word| external::expand(word)).collect();
+    let cmds = expanded.as_slice();
+    if external::has_token(&raw[0]) {
+        // without falling back to cli
+        log::error!(
+            "An external value cannot be used as a command: {}",
+            crate::util::json::py_repr_str(&cmds[0])
+        );
+        return (Next::Abort, String::new());
+    }
     let first = cmds[0].as_str();
     if let Some(topic) = first.strip_prefix('?') {
         // printed like the reference does, past any redirection
@@ -197,6 +217,7 @@ async fn next_cmd(
     let mut ctx = Ctx {
         app,
         cmds,
+        raw,
         json,
         end,
         sink,
@@ -255,7 +276,8 @@ async fn dispatch(c: &mut Ctx<'_>, name: &str) -> CmdResult {
         "time" => device::time(c).await,
         "apply_to" | "at" => {
             let filter = c.arg(1)?.to_string();
-            let line = c.arg(2)?.to_string();
+            // the line keeps its external values for each contact
+            let line = c.raw_arg(2)?.to_string();
             let (json, end) = (c.json, c.end.to_string());
             c.flush_out();
             match crate::interactive::apply_command_to_contacts(
@@ -285,6 +307,7 @@ async fn dispatch(c: &mut Ctx<'_>, name: &str) -> CmdResult {
         "add_channel" => channels::add_channel(c).await,
         "remove_channel" => channels::remove_channel(c).await,
         "scope" => channels::scope(c).await,
+        "add_known_scopes" => channels::add_known_scopes(c),
         "reboot" => device::reboot(c).await,
         "msg" | "m" | "{" => messaging::msg(c).await,
         "chan" | "ch" => messaging::chan(c).await,
@@ -354,6 +377,11 @@ async fn dispatch(c: &mut Ctx<'_>, name: &str) -> CmdResult {
             messaging::subscribe_to_msgs(c.app, c.json).await;
             Ok(0)
         }
+        "mute" => crate::unread::mute(c, name).await,
+        "unmute" => crate::unread::unmute(c, name).await,
+        "focus" => Ok(crate::unread::focus(c)),
+        "unfocus" => crate::unread::unfocus(c).await,
+        "unread" => crate::unread::unread(c).await,
         "echo" => {
             let text = c.arg(1)?.to_string();
             c.line(&text);

@@ -55,6 +55,11 @@ pub fn vf64(v: &Value, key: &str) -> f64 {
 pub struct Settings {
     /// Show SNR in received messages (`print_snr`).
     pub print_snr: bool,
+    /// Show the scope of received channel messages (`print_scope`).
+    pub print_scope: bool,
+    /// Only the messages of the chat's destination are shown, the others
+    /// held back (`focus`).
+    pub focus: bool,
     /// ANSI colors (`color`, `-c`).
     pub color: bool,
     /// Show received channel data (`display_channel_data`).
@@ -105,6 +110,8 @@ impl Default for Settings {
         let classic = cfg!(any(target_os = "macos", target_os = "windows"));
         Self {
             print_snr: false,
+            print_scope: false,
+            focus: false,
             color: true,
             display_channel_data: true,
             timestamp: String::new(),
@@ -226,6 +233,8 @@ pub struct State {
     pub message_log: Option<PathBuf>,
     /// Names of the device's custom variables (for completion).
     pub custom_vars: Vec<String>,
+    /// Muted contacts and channels and the messages held back for them.
+    pub unread: crate::unread::Unread,
 }
 
 impl State {
@@ -389,8 +398,10 @@ impl App {
         self.mc.self_info().map_or(Value::Null, |i| to_value(&i))
     }
 
-    /// Finds a contact by key prefix or name (`get_contact_from_arg`).
+    /// Finds a contact by key prefix or name (`get_contact_from_arg`), an
+    /// external value in `arg` put back first.
     pub async fn contact_from_arg(&self, arg: &str) -> Option<Contact> {
+        let arg = &crate::util::external::expand(arg);
         let _ = self.mc.ensure_contacts(false).await;
         if !arg.is_empty()
             && arg.chars().all(|c| c.is_ascii_hexdigit())
@@ -467,12 +478,14 @@ impl App {
         channels
     }
 
-    /// Finds a channel by name (`get_channel_by_name`).
+    /// Finds a channel by name (`get_channel_by_name`), an external value in
+    /// `name` put back first.
     pub async fn channel_by_name(&self, name: &str) -> Option<ChannelEntry> {
+        let name = &crate::util::external::expand(name);
         self.channels(false)
             .await
             .into_iter()
-            .find(|c| c.name == name)
+            .find(|c| c.name == *name)
     }
 
     /// Name of a channel slot when channels have been fetched.
@@ -504,8 +517,10 @@ impl App {
     /// in the chat: unless the current scope is `None` already, the device
     /// goes back to its default scope and `None` becomes the current scope.
     /// Returns the active scope, or `None` when scopes are unsupported or
-    /// failed.
+    /// failed. An external value in `scope` is put back first.
     pub async fn set_scope(&self, scope: Option<&str>) -> Option<String> {
+        let expanded = scope.map(crate::util::external::expand);
+        let scope = expanded.as_deref();
         if self.state().no_scope {
             return None;
         }

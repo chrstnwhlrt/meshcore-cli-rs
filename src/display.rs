@@ -109,6 +109,12 @@ pub fn format_message(app: &App, data: &Value, json_output: bool, end: &str) -> 
     {
         let _ = write!(path_str, ",{}dB", py_number(snr));
     }
+    // the name of a known scope the message came in (add_known_scopes)
+    if settings.print_scope
+        && let Some(scope) = data.get("scope").filter(|s| py_truthy(s))
+    {
+        let _ = write!(path_str, ",{}", crate::unread::py_str(scope));
+    }
 
     let finish = |disp: String| -> String {
         let disp = if settings.color {
@@ -190,15 +196,31 @@ fn channel_prefix(app: &App, data: &Value, path_str: &str) -> String {
     format!("{}{name} {path_str}", ansi::GREEN)
 }
 
+/// Python's truth value of a json value.
+fn py_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
 /// Handles an incoming message event (`handle_message`); `event_type` is
 /// the name of its `EventType` in the reference.
 async fn handle_message(app: &App, payload: Value, event_type: &str) {
     let json_output = app.settings().json_msgs;
-    // sender names come from the contact list, which json leaves out
-    if !json_output {
-        let _ = app.mc.ensure_contacts(false).await;
+    // a message held back for a muted contact or channel shows nothing; one
+    // that cannot be stored ends the reference's event handler there
+    match crate::unread::process_event_message(app, &payload, json_output, "\n").await {
+        Ok(text) => output::print(&text),
+        Err(e) => {
+            log::error!("Error in event handler for EventType.{event_type}: {e}");
+            return;
+        }
     }
-    output::print(&format_message(app, &payload, json_output, "\n"));
     // the message is logged before the handlers get it; a log that cannot
     // be written ends the reference's event handler there
     if let Err(e) = app.log_message(payload.clone()) {

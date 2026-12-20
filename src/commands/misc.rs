@@ -95,6 +95,8 @@ pub fn alias(c: &mut Ctx<'_>) -> CmdResult {
         let mut state = c.app.state();
         if value.is_empty() {
             state.remove_alias(&key);
+        } else if crate::util::external::has_token(c.raw_arg(2)?) {
+            log::error!("Cannot define an alias from an external value");
         } else if !crate::util::alnum::starts_alnum(&key) {
             // "@" and such a name would not be taken as the alias
             log::error!("Alias key must start with a letter or digit");
@@ -152,7 +154,9 @@ pub async fn aliases_load(c: &mut Ctx<'_>) -> CmdResult {
 pub fn handler_attach(c: &mut Ctx<'_>) -> CmdResult {
     let kind = c.arg(1)?.to_string();
     let cmd = c.arg(2)?.to_string();
-    match c.app.handlers.attach(&kind, &cmd) {
+    // the program is started from the words as they came
+    let raw = c.raw_arg(2)?.to_string();
+    match c.app.handlers.attach(&kind, &cmd, &raw) {
         Ok(description) => {
             if c.json {
                 c.json_line(&description);
@@ -302,7 +306,8 @@ pub async fn timer(c: &mut Ctx<'_>) -> CmdResult {
     if valid {
         let id = c.app.timers.next_id();
         let secs = seconds(c.arg(pos)?)?;
-        let cmd = c.arg(pos + 1)?.to_string();
+        // the line keeps its external values until it runs
+        let cmd = c.raw_arg(pos + 1)?.to_string();
         let timer = Timer {
             id,
             secs,

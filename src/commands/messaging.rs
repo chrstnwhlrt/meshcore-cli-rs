@@ -9,7 +9,6 @@ use serde_json::{Value, json};
 
 use super::{CmdError, CmdResult, Ctx};
 use crate::app::{App, to_value};
-use crate::display::format_message;
 
 /// Why a message was not sent, or not logged.
 #[derive(Debug)]
@@ -73,8 +72,10 @@ fn c_prefix(bytes: &[u8]) -> [u8; 6] {
     prefix
 }
 
-/// Sends a message without waiting (`send_msg`); logs it on success.
+/// Sends a message without waiting (`send_msg`); logs it on success. Here
+/// and in the other senders an external value in the text is put back.
 pub async fn send_msg(app: &App, to: &Recipient, text: &str) -> Result<Value, SendError> {
+    let text = &crate::util::external::expand(text);
     let sent = app.mc.send_msg(to.destination(), text, None, 0).await?;
     let value = to_value(&sent);
     if let Recipient::Contact(contact) = to {
@@ -93,6 +94,7 @@ pub async fn send_msg(app: &App, to: &Recipient, text: &str) -> Result<Value, Se
 /// character), when nothing was sent, or a message log that cannot be
 /// written.
 pub async fn msg_ack(app: &App, to: &Recipient, text: &str) -> Result<bool, SendError> {
+    let text = &crate::util::external::expand(text);
     let (max_attempts, flood_after, max_flood_attempts) = {
         let s = app.settings();
         (s.max_attempts, s.flood_after, s.max_flood_attempts)
@@ -134,6 +136,7 @@ pub async fn msg_ack(app: &App, to: &Recipient, text: &str) -> Result<bool, Send
 
 /// Sends a command to a node (`send_cmd`); logs it on success.
 pub async fn send_cmd_logged(app: &App, contact: &Contact, cmd: &str) -> Result<Value, SendError> {
+    let cmd = &crate::util::external::expand(cmd);
     let sent = app
         .mc
         .send_cmd(
@@ -150,6 +153,7 @@ pub async fn send_cmd_logged(app: &App, contact: &Contact, cmd: &str) -> Result<
 
 /// Sends a channel message (`send_chan_msg`); logs it on success.
 pub async fn send_chan_msg(app: &App, index: u8, text: &str) -> Result<Value, SendError> {
+    let text = &crate::util::external::expand(text);
     app.mc.send_chan_msg(index, text, None).await?;
     let chan_name = app
         .cached_channel_name(index)
@@ -409,16 +413,19 @@ pub async fn cmd(c: &mut Ctx<'_>) -> CmdResult {
     Ok(2)
 }
 
-/// Fetches one message and formats it; `None` when there is none.
-async fn next_message(c: &mut Ctx<'_>, end: &str) -> Option<String> {
-    match c.app.mc.get_msg().await {
-        Ok(Some(message)) => {
-            // sender names come from the contact list, which json leaves out
-            if !c.json {
-                let _ = c.app.mc.ensure_contacts(false).await;
-            }
-            Some(format_message(c.app, &to_value(&message), c.json, end))
-        }
+/// Fetches one message and formats it, empty when it is held back for a
+/// muted contact or channel; `None` when there is none.
+///
+/// # Errors
+///
+/// A message that could not be held back, which ends the command.
+async fn next_message(c: &mut Ctx<'_>, end: &str) -> Result<Option<String>, CmdError> {
+    Ok(match c.app.mc.get_msg().await {
+        Ok(Some(message)) => Some(
+            crate::unread::process_event_message(c.app, &to_value(&message), c.json, end)
+                .await
+                .map_err(CmdError::Failed)?,
+        ),
         Ok(None) => {
             log::debug!("No more messages");
             None
@@ -431,13 +438,13 @@ async fn next_message(c: &mut Ctx<'_>, end: &str) -> Option<String> {
             log::error!("Error retrieving messages: {payload}");
             None
         }
-    }
+    })
 }
 
 /// `recv` / `r`: reads the next message.
 pub async fn recv(c: &mut Ctx<'_>) -> CmdResult {
     // process_event_message with its own end of line, as in the reference
-    if let Some(text) = next_message(c, "\n").await {
+    if let Some(text) = next_message(c, "\n").await? {
         c.emit(&text);
     }
     Ok(0)
@@ -450,7 +457,12 @@ pub async fn sync_msgs(c: &mut Ctx<'_>) -> CmdResult {
         c.emit("[");
     }
     let mut first = true;
-    while let Some(text) = next_message(c, end).await {
+    // until there is no message: one held back shows nothing, and no
+    // separator in json
+    while let Some(text) = next_message(c, end).await? {
+        if text.is_empty() {
+            continue;
+        }
         if !first && c.json {
             c.emit(",\n");
         }
@@ -478,7 +490,7 @@ pub async fn wait_msg(c: &mut Ctx<'_>, timeout: Option<f64>) -> Result<(), CmdEr
         }
         return Ok(());
     }
-    if let Some(text) = next_message(c, "\n").await {
+    if let Some(text) = next_message(c, "\n").await? {
         c.emit(&text);
     }
     Ok(())

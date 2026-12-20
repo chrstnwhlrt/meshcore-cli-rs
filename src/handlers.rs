@@ -91,19 +91,24 @@ impl Handlers {
         crate::util::lock(&self.inner)
     }
 
-    /// Starts `cmd` as handler for `kind`; returns its description.
+    /// Starts `cmd` as handler for `kind`; returns its description. The
+    /// program is started from `raw`, the command with its external values
+    /// still as tokens, which may not name the program.
     ///
     /// # Errors
     ///
     /// Returns a message for unknown kinds or when the process cannot start.
-    pub fn attach(&self, kind: &str, cmd: &str) -> Result<Value, AttachError> {
+    pub fn attach(&self, kind: &str, cmd: &str, raw: &str) -> Result<Value, AttachError> {
+        use crate::util::external::{ProgramError, program_args};
         use AttachError::{Logged, Raised};
 
         if !KINDS.contains(&kind) {
             return Err(Logged(format!("Value error Unknown handler type {kind}")));
         }
-        let argv =
-            crate::util::shlex::split(cmd).map_err(|e| Logged(format!("Value error {e}")))?;
+        let argv = program_args(raw).map_err(|e| match e {
+            ProgramError::Parse(e) => Logged(format!("Value error {e}")),
+            ProgramError::External => Logged(format!("Permission denied: {cmd}")),
+        })?;
         let Some((program, program_args)) = argv.split_first() else {
             // asyncio.create_subprocess_exec() called without a program
             return Err(Raised(
@@ -345,7 +350,7 @@ mod tests {
         let file = std::env::temp_dir().join(format!("mccli-handler-{}", std::process::id()));
         let handlers = Handlers::default();
         let cmd = format!("sh -c 'cat > \"$1\"' sh '{}'", file.display());
-        assert!(handlers.attach("msgs", &cmd).is_ok());
+        assert!(handlers.attach("msgs", &cmd, &cmd).is_ok());
         for n in 0..3 {
             handlers.enqueue("msgs", &json!({ "n": n }));
         }

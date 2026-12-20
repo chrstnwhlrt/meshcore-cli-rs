@@ -16,6 +16,7 @@ mod paths;
 mod repeater;
 mod signals;
 mod timers;
+mod unread;
 mod util;
 
 use std::process::ExitCode;
@@ -404,8 +405,11 @@ async fn run(argv: Vec<String>, session: &OnceLock<Arc<App>>) -> ExitCode {
         }
     }
 
-    if (o.commands.is_empty() || force_interactive) && output::stdout_error().is_none() {
-        interactive::interactive_loop(&app, o.json).await;
+    if (o.commands.is_empty() || force_interactive)
+        && output::stdout_error().is_none()
+        && let Err(e) = interactive::interactive_loop(&app, o.json).await
+    {
+        return python_error(&e);
     }
     ExitCode::SUCCESS
 }

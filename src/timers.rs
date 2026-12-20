@@ -229,10 +229,16 @@ impl Timers {
         let entries: Vec<String> = timers
             .iter()
             .map(|(timer, remaining)| {
+                // shown with its external values in place, unlike the
+                // other descriptions
+                let shown = Timer {
+                    cmd: crate::util::external::expand(&timer.cmd),
+                    ..timer.clone()
+                };
                 format!(
                     "{}: {}",
                     dumps(&Value::from(timer.id.to_string())),
-                    describe(app, timer, *remaining)
+                    describe(app, &shown, *remaining)
                 )
             })
             .collect();

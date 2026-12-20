@@ -636,7 +636,7 @@ pub async fn apply_command_to_contacts(
     let _ = app.mc.ensure_contacts(false).await;
     // time.time() of the reference, with its fraction of a second
     let now = crate::util::time::now_f64();
-    let filter = match Filter::parse(filter, now) {
+    let filter = match Filter::parse(&crate::util::external::expand(filter), now) {
         Ok(filter) => filter,
         Err(FilterError::Logged(message)) => {
             log::error!("{message}");

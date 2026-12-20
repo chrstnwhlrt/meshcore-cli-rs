@@ -2,6 +2,7 @@
 
 pub mod alnum;
 pub mod ansi;
+pub mod external;
 pub mod json;
 pub mod printable;
 pub mod py;

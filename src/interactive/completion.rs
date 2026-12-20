@@ -31,6 +31,8 @@ fn root_set() -> CompletionTree {
     set.node("tuning", leaves(&[",", "af,tx_d"]));
     add_leaves(&mut set, &["lat", "lon", "coords", "private_key"]);
     set.node("print_snr", on_off());
+    set.node("print_scope", on_off());
+    set.node("focus", leaves(&["on", "off", "toggle"]));
     set.node("print_timestamp", leaves(&["on", "off", "%Y:%M"]));
     set.node("json_msgs", on_off());
     set.node("color", on_off());
@@ -116,6 +118,8 @@ fn root_get() -> CompletionTree {
         "lon",
         "private_key",
         "print_snr",
+        "print_scope",
+        "focus",
         "print_timestamp",
         "json_msgs",
         "color",
@@ -181,13 +185,19 @@ fn root_commands(
     contacts: &CompletionTree,
     pending: &CompletionTree,
     discovered: &CompletionTree,
+    to_list: &CompletionTree,
 ) -> CompletionTree {
     let mut root = CompletionTree::new();
     add_leaves(&mut root, &["public", "chan"]);
     root.node("chan_data", options(&["-p"]));
     add_leaves(&mut root, &["ver", "infos", "advert", "floodadv", "cli"]);
     root.node("msg", contacts.clone());
-    add_leaves(&mut root, &["wait_ack", "time"]);
+    root.node("mute", to_list.clone());
+    root.node("unmute", to_list.clone());
+    add_leaves(
+        &mut root,
+        &["focus", "unfocus", "unread", "wait_ack", "time"],
+    );
     root.node("clock", leaves(&["sync"]));
     add_leaves(&mut root, &["reboot", "card", "upload_card"]);
     for key in ["contacts", "lc"] {
@@ -277,6 +287,7 @@ fn root_commands(
             "apply_to",
             "at",
             "scope",
+            "add_known_scopes",
             "send_raw",
             "sync_msgs",
             "recv",
@@ -548,16 +559,15 @@ pub fn make_completion_dict(app: &App, to: Option<&Target>) -> CompletionTree {
     to_list.update(&contacts);
     to_list.leaf("ch");
     to_list.leaf("ch0");
-    to_list.leaf("public");
     for channel in channels.iter().filter(|c| !c.name.is_empty()) {
         to_list.leaf(channel.name.clone());
     }
 
     let mut completion = CompletionTree::new();
     completion.node("to", to_list.clone());
-    completion.node("/to", to_list);
+    completion.node("/to", to_list.clone());
 
-    let root = root_commands(&contacts, &pending, &discovered);
+    let root = root_commands(&contacts, &pending, &discovered, &to_list);
     match to {
         None => {
             completion.update(&root);

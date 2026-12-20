@@ -182,6 +182,11 @@ pub async fn set(c: &mut Ctx<'_>) -> CmdResult {
         "slash_end" => app.settings().slash_end = value,
         "invert_slash" => app.settings().invert_slash = value == "on",
         "display_channel_data" => app.settings().display_channel_data = value == "on",
+        "focus" => crate::unread::set_focus(c, &value).await?,
+        "print_scope" => {
+            app.settings().print_scope = value == "on";
+            echo_setting(c, &param, &value);
+        }
         "color" | "print_timestamp" | "print_snr" | "json_log_rx" | "channel_echoes"
         | "advert_echoes" | "echo_unk_chans" | "print_adverts" | "print_path_updates"
         | "print_new_contacts" | "json_msgs" => {
@@ -485,7 +490,14 @@ pub async fn get(c: &mut Ctx<'_>) -> CmdResult {
             json!(s.print_new_contacts),
             on_off(s.print_new_contacts),
         ),
+        "focus" => show(c, "focus", json!(s.focus), on_off(s.focus)),
         "print_snr" => show(c, "print_snr", json!(s.print_snr), on_off(s.print_snr)),
+        "print_scope" => show(
+            c,
+            "print_scope",
+            json!(s.print_scope),
+            on_off(s.print_scope),
+        ),
         "name"
         | "tx"
         | "coords"

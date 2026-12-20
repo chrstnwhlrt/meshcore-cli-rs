@@ -368,6 +368,24 @@ pub fn has_placeholder(template: &str, name: &str) -> Result<bool, FormatError> 
     Ok(false)
 }
 
+/// The names of the fields of a template as `string.Formatter().parse`
+/// gives them: the fields at the top only, not those in a format spec, and
+/// the whole template read.
+///
+/// # Errors
+///
+/// Returns the error of a malformed template.
+pub fn field_names(template: &str) -> Result<Vec<String>, FormatError> {
+    let mut markup = Markup::new(template);
+    let mut names = Vec::new();
+    while let Some((_, field)) = markup.next_piece()? {
+        if let Some(field) = field {
+            names.push(field.name);
+        }
+    }
+    Ok(names)
+}
+
 /// A port of the reference's `SafeFormatter`, a restricted
 /// `string.Formatter`.
 ///

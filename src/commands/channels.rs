@@ -197,6 +197,25 @@ pub async fn scope(c: &mut Ctx<'_>) -> CmdResult {
     Ok(1)
 }
 
+/// `add_known_scopes <scope,...>`: scopes to recognise in received packets,
+/// whose name the RX log and channel messages then carry. A name gets a
+/// `#` in front unless it has one.
+pub fn add_known_scopes(c: &mut Ctx<'_>) -> CmdResult {
+    let scopes = c.arg(1)?.to_string();
+    for scope in scopes.split(',') {
+        let name = if scope.starts_with('#') {
+            scope.to_string()
+        } else {
+            format!("#{scope}")
+        };
+        c.app
+            .mc
+            .add_known_scope(&name, None)
+            .map_err(|e| super::CmdError::Failed(e.to_string()))?;
+    }
+    Ok(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

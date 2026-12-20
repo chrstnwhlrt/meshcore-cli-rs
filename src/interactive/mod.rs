@@ -28,6 +28,7 @@ use crate::editor::{Completion, LineEditor, StyledPrompt};
 use crate::output::{self, Sink};
 use crate::paths;
 use crate::util::ansi;
+use crate::util::external;
 use crate::util::py;
 use crate::util::shlex;
 use crate::util::text::{
@@ -104,6 +105,8 @@ fn build_prompt(app: &App, nav: &Nav, last_ack: bool) -> StyledPrompt {
         p.push_str(ansi::INVERT);
     }
     p.push_str(ansi::BGRAY);
+    // what focus and muting hold back
+    p.push_str(&crate::unread::indicator(app));
     p.push_str(&app.self_name());
     let scope = nav.scope.as_deref().filter(|s| !s.is_empty());
     match refresh(app, nav.contact.as_ref()) {
@@ -201,6 +204,7 @@ impl From<crate::util::text::FormatError> for AliasError {
 }
 
 /// Expands `@alias args` (`{c}` is the current contact or the first arg).
+/// The contact name and the arguments go in as external values.
 fn expand_alias(app: &App, contact: Option<&Target>, line: &str) -> Result<String, AliasError> {
     let missing = || AliasError::Logged("list index out of range".to_string());
     let args = shlex::split(&line[1..]).map_err(|e| AliasError::Logged(e.to_string()))?;
@@ -211,18 +215,19 @@ fn expand_alias(app: &App, contact: Option<&Target>, line: &str) -> Result<Strin
         .alias(name)
         .ok_or_else(|| AliasError::Logged(crate::util::json::py_repr_str(name)))?;
     let mut keywords = HashMap::new();
-    let positional: Vec<String> = if has_placeholder(&alias, "c")? {
+    let positional = if has_placeholder(&alias, "c")? {
         if let Some(target) = contact.filter(|t| t.kind() > 0) {
-            keywords.insert("c".to_string(), target.name());
-            args[1..].to_vec()
+            keywords.insert("c".to_string(), external::protect(&target.name()));
+            &args[1..]
         } else {
             let c = args.get(1).ok_or_else(missing)?;
-            keywords.insert("c".to_string(), c.clone());
-            args[2..].to_vec()
+            keywords.insert("c".to_string(), external::protect(c));
+            &args[2..]
         }
     } else {
-        args[1..].to_vec()
+        &args[1..]
     };
+    let positional: Vec<String> = positional.iter().map(|a| external::protect(a)).collect();
     Ok(SafeFormatter::format(&alias, &positional, &keywords)?)
 }
 
@@ -292,7 +297,12 @@ async fn fetch_contacts_animated(app: &App) {
 pub static IN_LOOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Runs the chat mode (`interactive_loop`).
-pub async fn interactive_loop(app: &Arc<App>, json_output: bool) {
+///
+/// # Errors
+///
+/// Stored messages that could not be shown, as `flush_unread` raises it:
+/// the reference ends with the exception.
+pub async fn interactive_loop(app: &Arc<App>, json_output: bool) -> Result<(), String> {
     output::println(
         "Interactive mode, most commands from terminal chat should work.\n\
          Use \"to\" to select recipient, use Tab to complete name ...\n\
@@ -308,8 +318,11 @@ pub async fn interactive_loop(app: &Arc<App>, json_output: bool) {
     app.channels(true).await;
     // the messages waiting stay on the device when nothing can be shown
     if output::stdout_error().is_some() {
-        return;
+        return Ok(());
     }
+    // the stored messages that are not hidden, before the waiting ones
+    app.state().unread.current = crate::unread::target_key(nav.contact.as_ref());
+    output::print(&crate::unread::flush(app, json_output).await?);
 
     let mut stdout = Sink::Stdout;
     process_cmds(
@@ -336,7 +349,7 @@ pub async fn interactive_loop(app: &Arc<App>, json_output: bool) {
             log::error!("Cannot start line editor: {e}");
             IN_LOOP.store(false, std::sync::atomic::Ordering::Relaxed);
             app.timers.cancel_all();
-            return;
+            return Ok(());
         }
     };
     editor.print_above_prompt();
@@ -417,7 +430,21 @@ pub async fn interactive_loop(app: &Arc<App>, json_output: bool) {
         match result {
             Ok((contact, scope, ack)) => {
                 last_ack = ack;
+                let changed = !same_target(contact.as_ref(), nav.contact.as_ref());
                 nav.set_contact(contact);
+                // a new destination shows what it held back; a failure there
+                // ends the chat, as the reference does not catch it
+                if changed {
+                    app.state().unread.current = crate::unread::target_key(nav.contact.as_ref());
+                    match crate::unread::flush(app, json_output).await {
+                        Ok(text) => output::print(&text),
+                        Err(e) => {
+                            IN_LOOP.store(false, std::sync::atomic::Ordering::Relaxed);
+                            app.timers.cancel_all();
+                            return Err(e);
+                        }
+                    }
+                }
                 nav.set_scope(scope);
             }
             // the loop's "except Exception": destination, scope and ack stay
@@ -434,6 +461,7 @@ pub async fn interactive_loop(app: &Arc<App>, json_output: bool) {
     }
     IN_LOOP.store(false, std::sync::atomic::Ordering::Relaxed);
     app.timers.cancel_all();
+    Ok(())
 }
 
 /// Result of processing a line: destination, scope and whether the last
@@ -669,7 +697,7 @@ pub async fn process_redirected_line(
             log::error!("Couldn't parse filename");
             return unchanged();
         };
-        let path = paths::expand_user(&file);
+        let path = paths::expand_user(&external::expand(&file));
         let opened = if append {
             std::fs::OpenOptions::new()
                 .create(true)
@@ -724,12 +752,16 @@ pub async fn process_redirected_line(
             log::error!("Couldn't parse name");
             return unchanged();
         };
-        let argv = match shlex::split(&pcom) {
+        let argv = match external::program_args(&pcom) {
             Ok(argv) if !argv.is_empty() => argv,
             // Popen([]) fails on args[0], which this redirection does not catch
             Ok(_) => return Err(Raised::Index("list index out of range".to_string())),
-            Err(_) => {
+            Err(external::ProgramError::Parse(_)) => {
                 log::error!("Couldn't parse name");
+                return unchanged();
+            }
+            Err(external::ProgramError::External) => {
+                log::error!("Permission denied: {pcom}");
                 return unchanged();
             }
         };
@@ -825,24 +857,37 @@ pub async fn process_redirected_line(
         } else if let Some(after) = rest.strip_prefix('|') {
             (String::new(), py::strip(after))
         } else if let Some((key, after)) = rest.split_once('|') {
-            (py::strip(key).to_string(), py::strip(after))
+            (key.to_string(), py::strip(after))
         } else {
             log::error!("Error with substitution: list index out of range");
             return unchanged();
+        };
+        // <names;separator| : both parts are optional, the separator is
+        // taken as written
+        let (key, sep) = match key.split_once(';') {
+            Some((names, sep)) => (
+                py::strip(names).to_string(),
+                Some(sep).filter(|s| !s.is_empty()),
+            ),
+            None => (py::strip(&key).to_string(), None),
         };
         let Ok((pcom, mcline)) = shlex::split_first_token(rest) else {
             log::error!("Couldn't parse name");
             return unchanged();
         };
-        let argv = match shlex::split(&pcom) {
+        let argv = match external::program_args(&pcom) {
             Ok(argv) if !argv.is_empty() => argv,
             // subprocess.run([]) fails on args[0]
             Ok(_) => {
                 log::error!("Error with substitution: list index out of range");
                 return unchanged();
             }
-            Err(_) => {
+            Err(external::ProgramError::Parse(_)) => {
                 log::error!("Couldn't parse name");
+                return unchanged();
+            }
+            Err(external::ProgramError::External) => {
+                log::error!("Permission denied: {pcom}");
                 return unchanged();
             }
         };
@@ -879,14 +924,31 @@ pub async fn process_redirected_line(
             log::error!("Couldn't parse name");
             return unchanged();
         };
-        let stdout = stdout.replace("\r\n", "\n").replace('\r', "\n");
-        let replacement = py::strip(&stdout).to_string();
-        let formatted = if key.is_empty() {
-            SafeFormatter::format(&mcline, &[replacement], &HashMap::new())
+        let stdout = py::universal_newlines(&stdout);
+        // the output goes in as external values: all of it for one
+        // placeholder or name, one field each for more of them
+        let values = if key.is_empty() {
+            external::split_output(&mcline, &stdout, sep).map(|values| (values, HashMap::new()))
         } else {
-            let mut keywords = HashMap::new();
-            keywords.insert(key, replacement);
-            SafeFormatter::format(&mcline, &[], &keywords)
+            let names: Vec<String> = key.split(',').map(|n| py::strip(n).to_string()).collect();
+            if names.len() > 1 {
+                external::split_fields(&stdout, names.len(), sep)
+                    .map(|values| (Vec::new(), names.into_iter().zip(values).collect()))
+            } else {
+                let value = external::protect(py::strip(&stdout));
+                Ok((Vec::new(), HashMap::from([(key, value)])))
+            }
+        };
+        let formatted = match values {
+            Ok((positional, keywords)) => SafeFormatter::format(&mcline, &positional, &keywords),
+            Err(external::SplitError::Index(e)) => {
+                log::error!("Error with substitution: {e}");
+                return unchanged();
+            }
+            Err(external::SplitError::Value(_)) => {
+                log::error!("Couldn't parse name");
+                return unchanged();
+            }
         };
         let result = match formatted {
             Ok(mcline) => {
@@ -961,13 +1023,16 @@ async fn goto(app: &Arc<App>, dest: &str, nav: &mut Nav, sink: &mut Sink) -> Res
         }
     }
     let mut dest_scope = None;
+    // an external value is no "name%scope", but may name a channel with a
+    // scope of its own
     if dest.contains('%') && nav.scope.is_some() {
         let (name, scope) = split_scope(&dest);
         dest = name;
         dest_scope = scope;
-    } else if let Some(scope) = app.state().scopes.get(&dest) {
+    } else if let Some(scope) = app.state().scopes.get(&external::expand(&dest)) {
         dest_scope = Some(scope.clone());
     }
+    let dest = external::expand(&dest);
 
     let self_name = app.self_name();
     let mut new_contact = app
