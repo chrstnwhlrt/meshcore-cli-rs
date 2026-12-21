@@ -35,21 +35,47 @@ pub fn format_local(timestamp: i64, pattern: &str) -> String {
 }
 
 /// The local time zone, chosen once. A set `TZ` names a file first, as
-/// glibc's `tzset` reads it for the reference: see [`zone_file`]. The rest
-/// is left to jiff: an unset `TZ` (the zone of `/etc/localtime`), POSIX
-/// rules, and names glibc does not find (in another case, or in a
-/// zoneinfo directory other than `TZDIR` and `/usr/share/zoneinfo`).
+/// glibc's `tzset` reads it for the reference: see [`zone_file`], then
+/// [`zone_without_file`]. An unset or empty `TZ` is left to jiff (the zone
+/// of `/etc/localtime`, UTC).
 #[must_use]
 pub fn local_zone() -> TimeZone {
     static ZONE: std::sync::OnceLock<TimeZone> = std::sync::OnceLock::new();
     ZONE.get_or_init(|| {
-        zone_file(
-            std::env::var("TZ").ok().as_deref(),
-            std::env::var_os("TZDIR").as_deref(),
-        )
-        .unwrap_or_else(TimeZone::system)
+        let tz = std::env::var("TZ").ok();
+        zone_file(tz.as_deref(), std::env::var_os("TZDIR").as_deref())
+            .or_else(|| tz.as_deref().and_then(zone_without_file))
+            .unwrap_or_else(TimeZone::system)
     })
     .clone()
+}
+
+/// The zone of a `TZ` value that names no file: a POSIX rule, as glibc
+/// reads the value then, else a zone of jiff's database, also one glibc
+/// does not find (in another case, or in a zoneinfo directory other than
+/// `TZDIR` and `/usr/share/zoneinfo`), else UTC as in glibc. jiff alone
+/// would also take the zone after `zoneinfo/` in a path that does not
+/// exist, and last read the value as a file relative to the current
+/// directory, which glibc never does. `None` for an empty value.
+#[cfg(unix)]
+fn zone_without_file(tz: &str) -> Option<TimeZone> {
+    let name = tz.strip_prefix(':').unwrap_or(tz);
+    if name.is_empty() {
+        return None;
+    }
+    if let Ok(zone) = TimeZone::posix(name) {
+        return Some(zone);
+    }
+    if let Ok(zone) = jiff::tz::db().get(name) {
+        return Some(zone);
+    }
+    Some(TimeZone::UTC)
+}
+
+/// Outside Unix jiff decides.
+#[cfg(not(unix))]
+fn zone_without_file(_tz: &str) -> Option<TimeZone> {
+    None
 }
 
 /// The zone of the file a `TZ` value names, without a leading `:`: an
@@ -207,6 +233,25 @@ pub fn parse_filter_time(value: &str, now: f64) -> Result<f64, Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn zones_without_a_file_go_as_in_glibc() {
+        let offset = |zone: TimeZone| zone.to_offset(jiff::Timestamp::UNIX_EPOCH).seconds();
+        assert_eq!(zone_without_file(""), None);
+        assert_eq!(zone_without_file(":"), None);
+        assert_eq!(zone_without_file("JST-9").map(offset), Some(9 * 3600));
+        assert_eq!(zone_without_file(":EST5").map(offset), Some(-5 * 3600));
+        // a relative path or one into zoneinfo that is not there: UTC, as
+        // glibc does, even where a file of that name exists from the
+        // current directory
+        assert_eq!(zone_without_file("./src/main.rs").map(offset), Some(0));
+        assert_eq!(
+            zone_without_file("/nonexistent/zoneinfo/Asia/Tokyo").map(offset),
+            Some(0)
+        );
+        assert_eq!(zone_without_file("No/Such_Zone").map(offset), Some(0));
+    }
 
     #[test]
     fn ages() {
