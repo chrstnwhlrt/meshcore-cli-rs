@@ -16,7 +16,7 @@ It is a port of [meshcore-cli](https://github.com/meshcore-dev/meshcore-cli), th
 
 ## Status
 
-The port follows meshcore-cli 1.6.18 (`d99ad1b` from 2026-12-14), with meshcore_py 2.3.23 as the reference for the protocol. The reference asks for meshcore_py 2.3.24 since 1.6.16, which only changes how meshcore_py connects over BLE.
+The port follows meshcore-cli 1.6.18 (`d99ad1b` from 2026-12-14), with meshcore_py 2.3.25 as the reference for the protocol.
 
 Devices are reached over a serial port (USB), TCP or BLE. BLE goes through BlueZ and is available on Linux only (feature `ble`, on by default); on other systems the BLE options are accepted and ignored.
 
