@@ -440,7 +440,8 @@ impl Repeater {
             self.color,
         );
 
-        while let Ok(line) = editor.readline(&prompt) {
+        while let Ok((returned, Ok(line))) = wait_for(editor.readline(&prompt)) {
+            editor = returned;
             // prompt_toolkit keeps the line as typed in the history
             editor.remember(&line);
             let cmd = py::strip(&line).to_string();
@@ -513,16 +514,20 @@ fn file_argument(input: &str, index: usize) -> Option<String> {
     let words: Vec<&str> = input.splitn(index + 1, ' ').collect();
     match words.get(index) {
         Some(file) if !py::strip(file).is_empty() => Some(py::strip(file).to_string()),
-        _ => prompt_for_file(),
+        _ => wait_for(prompt_for_file()),
     }
 }
 
+/// Waits for a prompt. The console runs in a blocking task.
+fn wait_for<T>(prompt: impl Future<Output = T>) -> T {
+    tokio::runtime::Handle::current().block_on(prompt)
+}
+
 /// Asks for a file name with path completion (`prompt_for_file`).
-#[must_use]
-pub fn prompt_for_file() -> Option<String> {
+pub async fn prompt_for_file() -> Option<String> {
     let history = paths::existing_config_dir().map(|_| paths::file_prompt_history());
     let prompt = "Enter filename (Tab to complete CTRL+C to cancel): ";
-    crate::editor::read_file_name(prompt, history).ok()
+    crate::editor::read_file_name(prompt, history).await.ok()
 }
 
 /// Decodes bytes as UTF-8, dropping invalid sequences (`errors='ignore'`).
@@ -663,6 +668,10 @@ pub fn run(port: &str, baudrate: i64, color: bool, args: &[String]) -> bool {
     if let Err(message) = repeater.talk(args) {
         output::println(&format!("Error: {message}"));
         return false;
+    }
+    // ended by a signal, not by the user: the program has said so
+    if crate::editor::closed() {
+        return true;
     }
     log::info!(
         "{}",

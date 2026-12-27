@@ -75,8 +75,9 @@ fn print_above_prompt(text: &str) -> bool {
             .is_some_and(|queue| queue.send(text.to_string()).is_ok())
 }
 
-/// Writes text to stdout; the first error is kept for [`stdout_error`].
-fn write_stdout(text: &str) {
+/// Writes text to stdout, whatever the prompt shows; the first error is kept
+/// for [`stdout_error`].
+pub fn write_stdout(text: &str) {
     let mut out = std::io::stdout().lock();
     if let Err(e) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
         lock(&STDOUT_ERROR).get_or_insert(e);

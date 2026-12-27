@@ -364,12 +364,7 @@ pub async fn interactive_loop(app: &Arc<App>, json_output: bool) -> Result<(), S
             slash_paths: true,
         });
 
-        let Ok((returned, result)) = tokio::task::spawn_blocking(move || {
-            let result = editor.readline(&prompt);
-            (editor, result)
-        })
-        .await
-        else {
+        let Ok((returned, result)) = editor.readline(&prompt).await else {
             log::error!("line editor task failed");
             break;
         };

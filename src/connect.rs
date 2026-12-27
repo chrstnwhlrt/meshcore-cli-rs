@@ -733,8 +733,7 @@ async fn scan_for(address: &str, timeout: f64) -> Result<Option<BleEntry>, ()> {
 /// Asks for the PIN to pair with (`-P`).
 #[cfg(all(feature = "ble", target_os = "linux"))]
 async fn ask_pin() -> Option<u32> {
-    let read = tokio::task::spawn_blocking(|| crate::editor::read_password("BLE PIN: ")).await;
-    let Ok(Ok(text)) = read else {
+    let Ok(text) = crate::editor::read_password("BLE PIN: ").await else {
         log::info!("Canceled");
         return None;
     };

@@ -40,6 +40,12 @@ const CLOSE_WAIT: Duration = Duration::from_millis(500);
 /// scope when it ends; another signal ends the wait at once.
 const TIMERS_END_WAIT: Duration = Duration::from_secs(5);
 
+/// The exit code after a signal, as a shell reports it for a program the
+/// signal killed.
+const fn signal_code(number: u8) -> u8 {
+    128 + number
+}
+
 fn main() -> ExitCode {
     Logger::init();
     let mut argv = Vec::new();
@@ -65,33 +71,36 @@ fn main() -> ExitCode {
 
 /// Ends the program after a signal it does not see, as while it waits for a
 /// terminal or a pipe to take its output.
-async fn end_blocked(session: Arc<OnceLock<Arc<App>>>) {
+async fn end_blocked(session: Arc<OnceLock<Arc<App>>>, terminal: Arc<signals::Terminal>) {
     let number = signals::terminated().await;
     tokio::time::sleep(2 * CLOSE_WAIT).await;
     if let Some(app) = session.get() {
         let _ = tokio::time::timeout(CLOSE_WAIT, app.mc.disconnect()).await;
     }
-    std::process::exit(128 + i32::from(number));
+    terminal.restore();
+    std::process::exit(signal_code(number).into());
 }
 
 /// Runs the program until it is done or a signal ends it, then closes the
 /// connection.
 async fn run_until_done(argv: Vec<String>) -> ExitCode {
     let session: Arc<OnceLock<Arc<App>>> = Arc::default();
-    tokio::spawn(end_blocked(Arc::clone(&session)));
+    let terminal = Arc::new(signals::Terminal::save());
+    tokio::spawn(end_blocked(Arc::clone(&session), Arc::clone(&terminal)));
     let mut signal = None;
     // timers are tasks of the commands' thread, as asyncio tasks are in the
     // reference: they run while the commands wait, never next to them
     let timers = tokio::task::LocalSet::new();
-    let code = tokio::select! {
+    let mut code = tokio::select! {
         // a signal that came while the program did not wait counts first
         biased;
         number = signals::ending() => {
             signal = Some(number);
-            ExitCode::SUCCESS
+            ExitCode::from(signal_code(number))
         }
         code = timers.run_until(run(argv, &session)) => code,
     };
+    editor::close();
     // timers end with the commands, as asyncio.run cancels their tasks and
     // runs them to their end: one in the middle of its line goes back to
     // the scope there was, so that the device does not keep the timer's
@@ -113,8 +122,10 @@ async fn run_until_done(argv: Vec<String>) -> ExitCode {
             _ = signals::ending() => {}
         }
         if interactive::IN_LOOP.load(Ordering::Relaxed) {
-            // the chat loop catches the cancellation in the reference
+            // the chat loop catches the cancellation in the reference, so
+            // the program ends as after "quit"
             output::println("Exiting cli");
+            code = ExitCode::SUCCESS;
         } else {
             output::println("\nExited cleanly");
         }
@@ -129,10 +140,10 @@ async fn run_until_done(argv: Vec<String>) -> ExitCode {
         // background, which needs the runtime for a moment
         tokio::time::sleep(CLOSE_WAIT).await;
     }
+    terminal.restore();
     match (signal, output::stdout_error()) {
-        // what a shell reports for a program killed by the signal, as the
-        // reference is
-        (Some(number), _) if number != signals::INTERRUPT => ExitCode::from(128 + number),
+        // the reference is killed by the signal, before it says anything
+        (Some(number), _) if number != signals::INTERRUPT => code,
         // the reference ends with this error
         (_, Some(error)) => {
             output::eprintln(&format!("Error: {error}"));
@@ -155,7 +166,7 @@ fn duration_option(value: &str) -> Result<f64, ExitCode> {
 }
 
 /// Ends the program like the reference after an exception: `Error:` and
-/// the message on stdout (the reference adds a traceback and exits with 0).
+/// the message on stdout (the reference adds a traceback on stderr).
 fn python_error(message: &str) -> ExitCode {
     output::println(&format!("Error: {message}"));
     ExitCode::FAILURE
@@ -267,7 +278,7 @@ async fn parse_options(argv: &[String]) -> Result<Options, ExitCode> {
                 match connect::select_device(o.target.scan_timeout, o.repeater_mode).await {
                     Some(connect::Selection::Ble(address)) => o.target.address = address,
                     Some(connect::Selection::Serial(port)) => o.target.serial_port = Some(port),
-                    None => return Err(ExitCode::SUCCESS),
+                    None => return Err(ExitCode::FAILURE),
                 }
             }
             Opt::Short(_) | Opt::Long(_) => {}
@@ -402,6 +413,8 @@ async fn run(argv: Vec<String>, session: &OnceLock<Arc<App>>) -> ExitCode {
                 "Problem while executing {}",
                 util::json::py_str_list(&o.commands)
             );
+            // also instead of chat mode
+            return ExitCode::FAILURE;
         }
     }
 

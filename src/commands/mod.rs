@@ -324,6 +324,7 @@ async fn dispatch(c: &mut Ctx<'_>, name: &str) -> CmdResult {
         "add_discovered" => remote::add_discovered(c).await,
         "req_regions" | "rr" => remote::req_regions(c).await,
         "req_owner" | "ro" => remote::req_owner(c).await,
+        "req_owner_info" | "roi" => remote::req_owner_info(c).await,
         "req_clock" => remote::req_clock(c).await,
         "req_telemetry" | "rt" => remote::req_telemetry(c).await,
         "sub_telemetry" => remote::sub_telemetry(c).await,

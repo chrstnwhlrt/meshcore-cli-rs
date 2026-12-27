@@ -42,6 +42,7 @@ fn is_contact_command(line: &str) -> bool {
         || word("rr")
         || line.starts_with("req_owner")
         || word("ro")
+        || word("roi")
         || line.starts_with("req_clock")
         || line.starts_with("req_acl")
         || word("ra")
@@ -480,11 +481,10 @@ async fn login_with_stored_password(
     if password.is_empty() {
         sink.flush();
         let prompt = format!("Password for {}: ", contact.name);
-        let read = tokio::task::spawn_blocking(move || crate::editor::read_password(&prompt)).await;
-        password = match read {
-            Ok(Ok(entered)) => entered,
+        password = match crate::editor::read_password(&prompt).await {
+            Ok(entered) => entered,
             // a KeyboardInterrupt, which the reference does not catch here
-            Ok(Err(rustyline::error::ReadlineError::Interrupted)) => {
+            Err(rustyline::error::ReadlineError::Interrupted) => {
                 app.interrupted.store(true, Ordering::Relaxed);
                 return Ok(());
             }

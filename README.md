@@ -16,7 +16,7 @@ It is a port of [meshcore-cli](https://github.com/meshcore-dev/meshcore-cli), th
 
 ## Status
 
-The port follows meshcore-cli 1.6.18 (`d99ad1b` from 2026-12-14), with meshcore_py 2.3.25 as the reference for the protocol.
+The port follows meshcore-cli 1.6.19 (`ab6a305` from 2026-12-26), with meshcore_py 2.3.25 as the reference for the protocol.
 
 Devices are reached over a serial port (USB), TCP or BLE. BLE goes through BlueZ and is available on Linux only (feature `ble`, on by default); on other systems the BLE options are accepted and ignored.
 
@@ -106,6 +106,16 @@ meshcore-cli-rs -s /dev/ttyUSB0 apply_to "t=2,u>1d,d" "cn trace"
 ```
 
 `apply_to` takes the filter and the commands as two arguments, so both need quotes in a shell when they contain spaces or `>`.
+
+### Exit codes
+
+| Code | Meaning |
+|------|---------|
+| 0 | the commands ran, or chat mode ended (also with Ctrl-C) |
+| 1 | wrong options, no connection, nothing chosen with `-S`, a word that is no command or setting, an init script that cannot be read, output that cannot be written |
+| 130 | ended by Ctrl-C (129 by SIGHUP, 143 by SIGTERM) |
+
+A word that is no command (or, after `set` and `get`, no setting) ends the program there: the commands after it do not run, and chat mode does not start. An error a command reports, such as an unknown contact or a missing argument, leaves the code at 0. At a prompt of a command, as in `wait_key`, Ctrl-C ends only the prompt.
 
 ### JSON
 
@@ -198,7 +208,7 @@ Everything lives in `~/.config/meshcore/` on all platforms. Files are only writt
 
 ## Differences to the Python reference
 
-BLE works on Linux only, through BlueZ. `-P` asks for the PIN in the terminal, `--pin <pin>` takes it from the command line. The reference passes `-P` on to its library, which since meshcore 2.3.23 refuses it on Linux ("BLE PIN must be 1 to 6 digits"), so there only `--pin` pairs. A `--pin` that is not 1 to 6 digits ends both with that message, the reference with a traceback. The connection is closed however the program ends, also by SIGTERM or SIGHUP. The reference leaves it up after SIGTERM, and the device does not advertise meanwhile. A timer in the middle of its line then also sets the flood scope back, as the reference does only when it ends by itself or by Ctrl-C.
+BLE works on Linux only, through BlueZ. `-P` asks for the PIN in the terminal, `--pin <pin>` takes it from the command line. The reference passes `-P` on to its library, which since meshcore 2.3.23 refuses it on Linux ("BLE PIN must be 1 to 6 digits"), so there only `--pin` pairs. A `--pin` that is not 1 to 6 digits ends both with that message, the reference with a traceback. The connection is closed however the program ends, also by SIGTERM or SIGHUP. The reference leaves it up after SIGTERM, and the device does not advertise meanwhile. A signal at a prompt also leaves the terminal as it was, where the reference leaves it without echo. A timer in the middle of its line then also sets the flood scope back, as the reference does only when it ends by itself or by Ctrl-C.
 
 Fixed in this port, where the reference fails or prints wrong data:
 
@@ -244,8 +254,9 @@ Behaves differently on purpose:
 - A contact timeout of `nan` or `inf` (`contact_timeout`, `set timeout`) shows as `null` in JSON (`contact_info`, `timers`); the reference writes `NaN` and `Infinity` there, which JSON does not have.
 - Whole numbers beyond 64 bits are refused with "int too big to convert". Python reads them and fails only when it packs them for the device, partly with another message, or takes them as they are, for example as a retry count or the count of `timer -n`.
 - There is no search for companions on the network over mDNS, which the reference does with zeroconf since 1.6.13: `-l` and `-S` list no TCP devices, and `-t` with a name it cannot connect to reports the error instead of looking the name up over mDNS.
+- A timer's line that asks for something (`wait_key`, a password, a file name) shows its prompt at a terminal when the one being typed at is done. The reference shows it at once, in place of that one.
 - `-D` keeps debug logging with `-j` and `-q`; the reference switches back to errors only once it is connected.
-- Wrong options, failed connections (in repeater mode also one that breaks later), init scripts that cannot be read and held back messages chat mode cannot read or remove end with exit code 1 and the message of the reference; the reference ends with 0, after a failed serial connection, script or held back message also with a Python traceback. Output that cannot be written, on a full disk or into a pipe nobody reads any more, ends the commands with exit code 1 as well; the reference ends them with 120.
+- An error that ends the program shows only its message, where the reference adds a Python traceback: after a failed serial connection, an init script that cannot be read, held back messages chat mode cannot read or remove and a repeater that is gone. Output that cannot be written, on a full disk or into a pipe nobody reads any more, ends the commands with exit code 1; the reference ends them with 120.
 - Local time uses the zone the C library of the reference reads from `TZ`, a file first, also under `posix/` or with `./` in its path. A zone name in another case, or one that exists only outside `/usr/share/zoneinfo` while `TZDIR` is unset (as on NixOS), is still found, where glibc uses UTC. The leap seconds of `right/` zones are not counted, and a POSIX rule with an offset beyond 24 hours gives UTC; glibc takes 24 hours there. A POSIX rule whose summer time runs past midnight at the end of the year (like `J365/25`) keeps it for the first hours of the new year, where glibc already shows standard time.
 - A command line argument that is not UTF-8 is refused before anything runs. The reference takes it, and commands that send it fail. Such a line in chat mode or the repeater console is reported and skipped; the reference reads it as text it cannot send.
 - When the program ends, handlers get the events still queued for them and half a second to finish, and what they print then is shown. The reference kills them at once, so events they have not processed yet are lost.
@@ -259,7 +270,7 @@ Behaves differently on purpose:
 - What firmware 1.19 drops or cannot handle is refused before sending as well. Receivers with 1.19 drop a direct message or a command to a node (`cmd`) with a control character other than tab and line breaks, and the attempt 255 of a chat message, so more than 255 attempts (`max_attempts`) are refused, as the attempts count from 0; no ACK or reply would come, while receivers up to 1.18 took them. A device with 1.19 does not find a contact with a public key of 32 zero bytes again, so that every change would add another copy (`add_contact`, `add_pending`, `add_discovered`, `change_path`, `change_flags`, `reset_advert_time`). The reference sends them all. Channel messages go out with any character but NUL.
 - Further details follow meshcore-rs, whose README lists where it differs from meshcore_py: for example `reload_contacts` forgets contacts removed on the device, and names longer than the 31 bytes the device keeps are cut at a character boundary.
 - The JSON of `req_neighbours` has no empty line after it.
-- The line editor is rustyline instead of prompt_toolkit: Tab prints the candidates instead of opening a menu and completes the whole word before the cursor, where prompt_toolkit only looks at the part after a character like `.` or `-`, and `-S` shows a numbered list instead of a dialog. Tab also offers the commands and settings the reference leaves out of its completion, like `sync_msgs`, `recv` or `set arrow_head`. Keys that edit the line follow rustyline's emacs mode where the two differ, as in the steps Ctrl-_ undoes, the search with Ctrl-R and Ctrl-S, Ctrl-X sequences and Alt-T (swaps words), and Ctrl-Space starts no selection; Ctrl-O runs the line, but does not fetch the next one from the history. The prompt keeps its colors for `TERM=linux` and `PROMPT_TOOLKIT_COLOR_DEPTH`, and with `NO_COLOR` set it is shown without any style; prompt_toolkit reduces its colors to 16 or as the variable says, and for `NO_COLOR` leaves out only the colors, so bold and reverse stay. With input from a pipe or a file no prompt is printed, and control characters stay in the line; prompt_toolkit prints its prompts with the lines it reads, warns that the input is not a terminal and takes control characters there as editing keys too (Ctrl-A moves to the start of the line).
+- The line editor is rustyline instead of prompt_toolkit: Tab prints the candidates instead of opening a menu and completes the whole word before the cursor, where prompt_toolkit only looks at the part after a character like `.` or `-`, and `-S` shows a numbered list instead of a dialog. Tab also offers the commands and settings the reference leaves out of its completion, like `sync_msgs`, `recv` or `set arrow_head`. Keys that edit the line follow rustyline's emacs mode where the two differ, as in the steps Ctrl-_ undoes, the search with Ctrl-R and Ctrl-S, Ctrl-X sequences and Alt-T (swaps words), and Ctrl-Space starts no selection; Ctrl-O runs the line, but does not fetch the next one from the history. The prompt keeps its colors for `TERM=linux` and `PROMPT_TOOLKIT_COLOR_DEPTH`, and with `NO_COLOR` set it is shown without any style; prompt_toolkit reduces its colors to 16 or as the variable says, and for `NO_COLOR` leaves out only the colors, so bold and reverse stay. With input from a pipe or a file no prompt is printed, a last line without a line end is run, and control characters stay in the line; prompt_toolkit drops that line, prints its prompts with the lines it reads, warns that the input is not a terminal and takes control characters there as editing keys too (Ctrl-A moves to the start of the line).
 
 ## Development
 

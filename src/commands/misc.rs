@@ -54,16 +54,8 @@ pub async fn wait_key(c: &mut Ctx<'_>) -> CmdResult {
     };
     c.flush_out();
     // Ctrl-C and Ctrl-D end the wait as Enter does, as in the reference
-    let _ = tokio::task::spawn_blocking(move || crate::editor::read_line(&prompt)).await;
+    let _ = crate::editor::read_line(&prompt).await;
     Ok(0)
-}
-
-/// Asks for a file name in a blocking task.
-async fn ask_file() -> Option<String> {
-    tokio::task::spawn_blocking(crate::repeater::prompt_for_file)
-        .await
-        .ok()
-        .flatten()
 }
 
 /// `script [file]`.
@@ -71,7 +63,7 @@ pub async fn script(c: &mut Ctx<'_>) -> CmdResult {
     let (argnum, file) = if c.has(1) {
         (1, Some(c.arg(1)?.to_string()))
     } else {
-        (0, ask_file().await)
+        (0, crate::repeater::prompt_for_file().await)
     };
     let Some(file) = file else {
         return Err(CmdError::Cancelled);
@@ -124,7 +116,7 @@ pub async fn aliases_load(c: &mut Ctx<'_>) -> CmdResult {
     let (argnum, file) = if c.has(1) {
         (1, Some(c.arg(1)?.to_string()))
     } else {
-        (0, ask_file().await)
+        (0, crate::repeater::prompt_for_file().await)
     };
     let Some(file) = file else {
         return Err(CmdError::Cancelled);

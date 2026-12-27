@@ -10,14 +10,17 @@
 //! * output from other tasks goes through an external printer so that it
 //!   appears above the prompt (`prompt_toolkit`'s `patch_stdout`),
 //! * a password prompt shows a star for each character typed, and Ctrl-C
-//!   at any prompt ends only that prompt, as it does there,
+//!   at any prompt ends only that prompt, as it does there, also when it
+//!   comes as a signal (`kill -INT`, or input from a pipe),
 //! * a line pasted along with a command answers the command's prompt,
 //! * Ctrl-Z, Ctrl-\, Ctrl-O and a single ESC act as there (see
 //!   [`bind_keys`] and [`config`]).
 
 use std::borrow::Cow;
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustyline::completion::{Completer, FilenameCompleter, Pair};
 use rustyline::config::Configurer as _;
@@ -29,11 +32,16 @@ use rustyline::validate::Validator;
 use rustyline::{
     Cmd, ColorMode, CompletionType, Config, Context, Editor, EventHandler, Helper, KeyEvent, Prompt,
 };
+use tokio::sync::oneshot;
+use tokio::task::JoinError;
 
 use crate::history::FileHistory;
 use crate::output;
 use crate::util::lock;
 use crate::util::text::escape_ansi;
+
+/// A line that was entered, or why there is none.
+pub type Line = Result<String, ReadlineError>;
 
 /// A prompt with a plain and a colored variant of the same width.
 #[derive(Debug, Clone)]
@@ -356,18 +364,17 @@ static IDLE: Mutex<Option<LineEditor>> = Mutex::new(None);
 /// # Errors
 ///
 /// Returns `Interrupted` on Ctrl-C and `Eof` on Ctrl-D.
-pub fn read_password(prompt: &str) -> Result<String, ReadlineError> {
-    ask(prompt, Completion::None, &[], true)
+pub async fn read_password(prompt: &str) -> Line {
+    ask(prompt, Completion::None, Vec::new(), true).await
 }
 
-/// Reads one line without history or completion, like a bare
-/// `PromptSession().prompt_async()` of the reference.
+/// Reads a line at a prompt of its own, without completion and history.
 ///
 /// # Errors
 ///
 /// Returns `Interrupted` on Ctrl-C and `Eof` on Ctrl-D.
-pub fn read_line(prompt: &str) -> Result<String, ReadlineError> {
-    ask(prompt, Completion::None, &[], false)
+pub async fn read_line(prompt: &str) -> Line {
+    ask(prompt, Completion::None, Vec::new(), false).await
 }
 
 /// Asks for a file name, with path completion and the names given before.
@@ -375,10 +382,10 @@ pub fn read_line(prompt: &str) -> Result<String, ReadlineError> {
 /// # Errors
 ///
 /// Returns `Interrupted` on Ctrl-C and `Eof` on Ctrl-D.
-pub fn read_file_name(prompt: &str, history: Option<PathBuf>) -> Result<String, ReadlineError> {
+pub async fn read_file_name(prompt: &str, history: Option<PathBuf>) -> Line {
     let mut history = history.map(FileHistory::new);
     let names = history.as_mut().map(FileHistory::load).unwrap_or_default();
-    let name = ask(prompt, Completion::Path, &names, false)?;
+    let name = ask(prompt, Completion::Path, names, false).await?;
     if let Some(history) = &mut history {
         history.append(&name);
     }
@@ -386,17 +393,20 @@ pub fn read_file_name(prompt: &str, history: Option<PathBuf>) -> Result<String, 
 }
 
 /// Reads a line at a prompt of its own.
-fn ask(
-    prompt: &str,
-    completion: Completion,
-    history: &[String],
-    masked: bool,
-) -> Result<String, ReadlineError> {
-    let mut editor = LineEditor::idle_or_new()?;
+async fn ask(prompt: &str, completion: Completion, history: Vec<String>, masked: bool) -> Line {
     let prompt = StyledPrompt::new(prompt, false);
-    let result = editor.ask(&prompt, completion, history, masked);
-    editor.lend();
-    result
+    if reads_plain_lines() {
+        return plain_line(&prompt).await;
+    }
+    let asked = tokio::task::spawn_blocking(move || {
+        let mut editor = LineEditor::idle_or_new()?;
+        let line = editor.ask(&prompt, completion, &history, masked);
+        editor.lend();
+        line
+    });
+    asked
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e).into()))
 }
 
 /// The settings of all line editors. An ESC with nothing after it for half
@@ -439,6 +449,10 @@ pub struct LineEditor {
     history: Option<FileHistory>,
     /// Texts of other tasks are printed above the prompt.
     prints_above: bool,
+    /// The printer for them until it is used. As long as there is one,
+    /// rustyline waits in `select()`, which sees a SIGINT that another thread
+    /// got; otherwise it waits in `read()` for the next key.
+    printer: Option<output::BoxedPrinter>,
 }
 
 impl LineEditor {
@@ -467,6 +481,10 @@ impl LineEditor {
         }
         let mut editor: Editor<CliHelper, DefaultHistory> = Editor::with_config(config()?)?;
         bind_keys(&mut editor);
+        let printer = editor
+            .create_external_printer()
+            .ok()
+            .map(|printer| Box::new(printer) as output::BoxedPrinter);
         editor.set_helper(Some(CliHelper {
             completion: Completion::None,
             files: FilenameCompleter::new(),
@@ -476,6 +494,7 @@ impl LineEditor {
             editor,
             history: None,
             prints_above: false,
+            printer,
         })
     }
 
@@ -507,7 +526,7 @@ impl LineEditor {
         completion: Completion,
         history: &[String],
         masked: bool,
-    ) -> Result<String, ReadlineError> {
+    ) -> Line {
         let no_history = DefaultHistory::with_config(&config()?);
         let console_history = std::mem::replace(self.editor.history_mut(), no_history);
         for entry in history {
@@ -515,7 +534,7 @@ impl LineEditor {
         }
         let console_completion = self.set_completion(completion);
         self.set_masked(masked);
-        let result = self.readline(prompt);
+        let result = self.edit_line(prompt);
         self.set_masked(false);
         self.set_completion(console_completion);
         *self.editor.history_mut() = console_history;
@@ -534,22 +553,40 @@ impl LineEditor {
         }
     }
 
-    /// Reads one line. Bytes that are no UTF-8, from a file or a terminal
-    /// with another encoding, are reported and the prompt starts anew.
+    /// Reads one line of the console, for which the editor is given away and
+    /// comes back with it.
     ///
     /// # Errors
     ///
-    /// Returns `Interrupted` on Ctrl-C and `Eof` on Ctrl-D.
-    pub fn readline(&mut self, prompt: &StyledPrompt) -> Result<String, ReadlineError> {
+    /// Fails when the editor is lost. The line is `Interrupted` on Ctrl-C and
+    /// `Eof` on Ctrl-D.
+    pub async fn readline(mut self, prompt: &StyledPrompt) -> Result<(Self, Line), JoinError> {
+        if reads_plain_lines() {
+            return Ok((self, plain_line(prompt).await));
+        }
+        let prompt = prompt.clone();
+        tokio::task::spawn_blocking(move || {
+            let line = self.edit_line(&prompt);
+            (self, line)
+        })
+        .await
+    }
+
+    /// Lets the user edit a line at the terminal. While another prompt has
+    /// it, as when a timer's line asks for a password in chat mode, this one
+    /// waits until that is done.
+    fn edit_line(&mut self, prompt: &StyledPrompt) -> Line {
+        let _turn = lock(&TERMINAL);
         let _shown = self.prints_above.then(output::PromptShown::new);
-        loop {
-            match self.editor.readline(prompt) {
-                Err(ReadlineError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
-                    log::error!("Unexpected error: {e}");
-                }
-                result => return result,
+        while !closed() {
+            EDITING.store(true, Ordering::SeqCst);
+            let line = self.editor.readline(prompt);
+            EDITING.store(false, Ordering::SeqCst);
+            if !is_unreadable(&line) {
+                return line;
             }
         }
+        Err(ReadlineError::Interrupted)
     }
 
     /// Adds a line to the in-memory and the file history.
@@ -566,9 +603,137 @@ impl LineEditor {
     /// Prints the texts of other tasks above the prompt while reading,
     /// unless input or output is no terminal.
     pub fn print_above_prompt(&mut self) {
-        if let Ok(printer) = self.editor.create_external_printer() {
-            output::start_printer(Box::new(printer));
+        if let Some(printer) = self.printer.take() {
+            output::start_printer(printer);
             self.prints_above = true;
+        }
+    }
+}
+
+/// Set when the program ends.
+static CLOSED: AtomicBool = AtomicBool::new(false);
+
+/// Lets no prompt start any more, for threads that still run when the
+/// program ends.
+pub fn close() {
+    CLOSED.store(true, Ordering::SeqCst);
+}
+
+/// Whether the program ends.
+pub fn closed() -> bool {
+    CLOSED.load(Ordering::SeqCst)
+}
+
+/// Held by the prompt that has the terminal; rustyline takes only one.
+static TERMINAL: Mutex<()> = Mutex::new(());
+
+/// True while rustyline has the terminal in raw mode for a prompt.
+static EDITING: AtomicBool = AtomicBool::new(false);
+
+/// Whether a prompt has set the terminal up for itself and not back yet.
+#[cfg(unix)]
+pub fn has_terminal() -> bool {
+    EDITING.load(Ordering::SeqCst)
+}
+
+/// Whether rustyline reads whole lines instead of keys: from a pipe or a
+/// file, and on the terminals it does not know how to edit lines on.
+fn reads_plain_lines() -> bool {
+    let unknown = |term: String| {
+        ["dumb", "cons25", "emacs"]
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(&term))
+    };
+    !std::io::stdin().is_terminal() || std::env::var("TERM").is_ok_and(unknown)
+}
+
+/// Reports a line that is no UTF-8, from a file or a terminal with another
+/// encoding; the prompt starts anew.
+fn is_unreadable(line: &Line) -> bool {
+    match line {
+        Err(ReadlineError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+            log::error!("Unexpected error: {e}");
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The lines read where [`reads_plain_lines`] holds.
+struct PlainLines {
+    /// The prompts that wait for one, the latest last: it gets the next
+    /// line, as in the reference.
+    waiting: Vec<oneshot::Sender<Line>>,
+    /// A line that came when no prompt waited for it any more; the next one
+    /// gets it, as the reference leaves the input unread.
+    left: Option<Line>,
+    /// A blocking task waits for the next line.
+    reading: bool,
+}
+
+static PLAIN_LINES: Mutex<PlainLines> = Mutex::new(PlainLines {
+    waiting: Vec::new(),
+    left: None,
+    reading: false,
+});
+
+/// Reads a line where [`reads_plain_lines`] holds. A blocking task reads it,
+/// so that a Ctrl-C can end the prompt meanwhile.
+async fn plain_line(prompt: &StyledPrompt) -> Line {
+    loop {
+        if std::io::stdin().is_terminal() {
+            output::write_stdout(prompt.raw());
+        }
+        let line = match next_plain_line() {
+            Ok(left) => left,
+            Err(mut line) => tokio::select! {
+                biased;
+                read = &mut line => read.unwrap_or(Err(ReadlineError::Eof)),
+                () = crate::signals::interrupted_prompt() => Err(ReadlineError::Interrupted),
+            },
+        };
+        if !is_unreadable(&line) {
+            return line;
+        }
+    }
+}
+
+/// The line that is left, or else where the next one will arrive.
+fn next_plain_line() -> Result<Line, oneshot::Receiver<Line>> {
+    let mut lines = lock(&PLAIN_LINES);
+    if let Some(left) = lines.left.take() {
+        return Ok(left);
+    }
+    let (sender, line) = oneshot::channel();
+    lines.waiting.push(sender);
+    if !std::mem::replace(&mut lines.reading, true) {
+        tokio::task::spawn_blocking(hand_out_lines);
+    }
+    Err(line)
+}
+
+/// Reads lines as long as prompts wait for them.
+fn hand_out_lines() {
+    loop {
+        let mut line = config()
+            .and_then(Editor::<(), DefaultHistory>::with_config)
+            .and_then(|mut editor| editor.readline(""));
+        let mut lines = lock(&PLAIN_LINES);
+        loop {
+            let Some(prompt) = lines.waiting.pop() else {
+                lines.left = Some(line);
+                break;
+            };
+            // a prompt that a Ctrl-C ended takes it no more
+            match prompt.send(line) {
+                Ok(()) => break,
+                Err(unread) => line = unread,
+            }
+        }
+        lines.waiting.retain(|prompt| !prompt.is_closed());
+        if lines.waiting.is_empty() {
+            lines.reading = false;
+            return;
         }
     }
 }

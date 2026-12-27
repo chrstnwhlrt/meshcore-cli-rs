@@ -277,11 +277,8 @@ pub async fn print_disc_trace_to(
 
 /// Reads a password, showing stars for it; Ctrl-C and Ctrl-D cancel.
 async fn read_password(prompt: &str) -> Result<String, CmdError> {
-    let prompt = prompt.to_string();
-    tokio::task::spawn_blocking(move || crate::editor::read_password(&prompt))
-        .await
-        .map_err(|e| CmdError::Failed(e.to_string()))?
-        .map_err(|_| CmdError::Cancelled)
+    let password = crate::editor::read_password(prompt).await;
+    password.map_err(|_| CmdError::Cancelled)
 }
 
 /// `login <name> <password>` (`$` asks for the password).
@@ -663,6 +660,32 @@ pub async fn req_owner(c: &mut Ctx<'_>) -> CmdResult {
                     vstr(&owner, "owner")
                 ));
             }
+        }
+    }
+    Ok(1)
+}
+
+/// `req_owner_info <ct>`: firmware version, name and owner of a repeater
+/// (needs a login).
+pub async fn req_owner_info(c: &mut Ctx<'_>) -> CmdResult {
+    let contact = with_contact!(c);
+    let options = c.app.request_options(&contact.public_key);
+    match c
+        .app
+        .mc
+        .req_owner_info_sync(&contact.public_key, options)
+        .await
+    {
+        Err(_) => request_error(c, "Getting data", "Error getting data"),
+        Ok(info) if c.json => c.json_line(&to_value(&info)),
+        Ok(info) => {
+            let owner = if info.owner.is_empty() {
+                String::new()
+            } else {
+                format!(", owned by {}", info.owner)
+            };
+            let (name, version) = (info.name, info.firmware_version);
+            c.line(&format!("{name} runs firmware {version}{owner}"));
         }
     }
     Ok(1)

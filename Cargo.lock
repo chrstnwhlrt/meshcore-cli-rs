@@ -710,6 +710,7 @@ dependencies = [
  "libc",
  "log",
  "meshcore",
+ "rustix",
  "rustyline",
  "serde",
  "serde_json",

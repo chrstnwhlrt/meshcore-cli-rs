@@ -140,6 +140,7 @@ pub fn command_help() -> &'static str {
     unsub_telemetry <ct>   : unsubscribe from pushed telemetry
     req_regions <ct>       : prints regions from repeater           rr
     req_owner <ct>         : prints owner for a repeater            ro
+    req_owner_info <ct>    : prints firmware, name, owner (login)   roi
     req_clock <ct>         : prints repeater timestamp (for sync)
     req_mma <ct> <f> <t>   : requests min/max/avg for a sensor      rm
     req_binary <ct> <hex>  : sends a binary request

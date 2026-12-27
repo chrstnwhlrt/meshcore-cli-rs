@@ -65,6 +65,8 @@ terminal_size = "0.4.4"
 # Open flags and error numbers, to report a serial port that cannot be
 # opened the way pyserial does
 libc = "0.2.191"
+# Sets the terminal back when a signal ends the program at a prompt
+rustix = { version = "1.1.6", features = ["process", "termios"] }
 
 [lints.rust]
 unsafe_code = "forbid"
