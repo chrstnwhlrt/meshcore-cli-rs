@@ -6,10 +6,15 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 
+const PROGRAM: &str = env!("CARGO_BIN_EXE_meshcore-cli-rs");
+
 /// The program with a home of its own, so that no init script and no history
 /// of the user gets in.
 fn program(args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_meshcore-cli-rs"));
+    at_home(Command::new(PROGRAM), args)
+}
+
+fn at_home(mut command: Command, args: &[&str]) -> Command {
     command
         .args(args)
         .env("HOME", env!("CARGO_TARGET_TMPDIR"))
@@ -122,13 +127,29 @@ fn commands_decide_the_exit_code() {
     }
 }
 
+/// The [`program`] with SIGINT as a terminal starts it. A shell without job
+/// control lets what it runs in the background ignore the signal, the tests and
+/// what they start too, and the program then leaves it ignored. Only GNU's
+/// `env` changes that; without it the program starts as it is.
+#[cfg(unix)]
+fn program_with_sigint(args: &[&str]) -> Command {
+    let option = "--default-signal=INT";
+    let known = Command::new("env").args([option, "true"]).output();
+    if !known.is_ok_and(|output| output.status.success()) {
+        return program(args);
+    }
+    let mut command = Command::new("env");
+    command.args([option, PROGRAM]);
+    at_home(command, args)
+}
+
 /// Starts the program with open input, waits until it printed "start" and
 /// sends it a signal.
 #[cfg(unix)]
 fn signalled(signal: &str, args: &[&str]) -> (Child, BufReader<std::process::ChildStdout>) {
     let port = companion();
     let connect = ["-q", "-t", "127.0.0.1", "-p", &port, "echo", "start"];
-    let mut child = program(&[&connect[..], args].concat())
+    let mut child = program_with_sigint(&[&connect[..], args].concat())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
