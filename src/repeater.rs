@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serialport::{ClearBuffer, SerialPort};
 
-use crate::editor::{Completion, CompletionTree, LineEditor, StyledPrompt};
+use crate::editor::{Completion, CompletionTree, LineEditor, StyledPrompt, closed};
 use crate::help;
 use crate::output;
 use crate::paths;
@@ -203,8 +203,12 @@ impl Repeater {
     }
 
     /// Processes one command line; returns false when the repeater reported
-    /// an error (used to stop scripts).
+    /// an error (used to stop scripts), and when a signal ends the program:
+    /// this thread goes on for a moment then, but sends nothing more.
     fn process_line(&mut self, input: &str, echo: bool, name: Option<&str>) -> Exchange<bool> {
+        if closed() {
+            return Ok(false);
+        }
         let lower = input.to_lowercase();
         let mut cmd = input.to_string();
 
@@ -277,6 +281,9 @@ impl Repeater {
             self.write(&format!("{cmd}\r"))?;
         }
         std::thread::sleep(Duration::from_millis(300));
+        if closed() {
+            return Ok(false);
+        }
 
         let waiting = self
             .port
@@ -395,6 +402,9 @@ impl Repeater {
             self.script_depth += 1;
             let result = self.process_line(line, true, None)?;
             self.script_depth -= 1;
+            if closed() {
+                return Ok(false);
+            }
             if !result {
                 log::info!("Error during script execution, exiting");
                 return Ok(false);
@@ -670,7 +680,7 @@ pub fn run(port: &str, baudrate: i64, color: bool, args: &[String]) -> bool {
         return false;
     }
     // ended by a signal, not by the user: the program has said so
-    if crate::editor::closed() {
+    if closed() {
         return true;
     }
     log::info!(

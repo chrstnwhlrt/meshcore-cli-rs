@@ -21,6 +21,7 @@ use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use rustyline::completion::{Completer, FilenameCompleter, Pair};
 use rustyline::config::Configurer as _;
@@ -583,6 +584,9 @@ impl LineEditor {
             EDITING.store(true, Ordering::SeqCst);
             let line = self.editor.readline(prompt);
             EDITING.store(false, Ordering::SeqCst);
+            if line.is_err() && terminal_gone() {
+                std::thread::sleep(HANGUP_WAIT);
+            }
             if !is_unreadable(&line) {
                 return line;
             }
@@ -635,6 +639,23 @@ static EDITING: AtomicBool = AtomicBool::new(false);
 #[cfg(unix)]
 pub fn has_terminal() -> bool {
     EDITING.load(Ordering::SeqCst)
+}
+
+/// How long a prompt waits for the SIGHUP that ends the program when its
+/// terminal is gone. The next command would run before it otherwise, as after
+/// Ctrl-D: closing the window at `wait_key reboot` rebooted the device.
+const HANGUP_WAIT: Duration = Duration::from_secs(1);
+
+/// Whether the terminal is gone, as when its window was closed.
+#[cfg(unix)]
+fn terminal_gone() -> bool {
+    rustix::termios::tcgetattr(std::io::stdin()).err() == Some(rustix::io::Errno::IO)
+}
+
+/// Not found out here.
+#[cfg(not(unix))]
+const fn terminal_gone() -> bool {
+    false
 }
 
 /// Whether rustyline reads whole lines instead of keys: from a pipe or a
@@ -693,6 +714,9 @@ async fn plain_line(prompt: &StyledPrompt) -> Line {
                 () = crate::signals::interrupted_prompt() => Err(ReadlineError::Interrupted),
             },
         };
+        if line.is_err() && terminal_gone() {
+            tokio::time::sleep(HANGUP_WAIT).await;
+        }
         if !is_unreadable(&line) {
             return line;
         }
