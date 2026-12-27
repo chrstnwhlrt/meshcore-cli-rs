@@ -81,12 +81,30 @@ async fn end_blocked(session: Arc<OnceLock<Arc<App>>>, terminal: Arc<signals::Te
     std::process::exit(signal_code(number).into());
 }
 
+/// Ends the program after such a signal when no task goes on any more: one
+/// that waits to print or log something can keep the runtime from seeing the
+/// signal at all. This thread has a runtime of its own for it.
+fn end_stuck(terminal: Arc<signals::Terminal>) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build();
+    if let Ok(runtime) = runtime {
+        std::thread::spawn(move || {
+            let number = runtime.block_on(signals::terminated());
+            std::thread::sleep(4 * CLOSE_WAIT);
+            terminal.restore();
+            std::process::exit(signal_code(number).into());
+        });
+    }
+}
+
 /// Runs the program until it is done or a signal ends it, then closes the
 /// connection.
 async fn run_until_done(argv: Vec<String>) -> ExitCode {
     let session: Arc<OnceLock<Arc<App>>> = Arc::default();
     let terminal = Arc::new(signals::Terminal::save());
     tokio::spawn(end_blocked(Arc::clone(&session), Arc::clone(&terminal)));
+    end_stuck(Arc::clone(&terminal));
     let mut signal = None;
     // timers are tasks of the commands' thread, as asyncio tasks are in the
     // reference: they run while the commands wait, never next to them
@@ -140,7 +158,10 @@ async fn run_until_done(argv: Vec<String>) -> ExitCode {
         // background, which needs the runtime for a moment
         tokio::time::sleep(CLOSE_WAIT).await;
     }
-    terminal.restore();
+    if terminal.restore() {
+        // the prompt has also switched bracketed paste on
+        output::write_stdout("\x1b[?2004l");
+    }
     match (signal, output::stdout_error()) {
         // the reference is killed by the signal, before it says anything
         (Some(number), _) if number != signals::INTERRUPT => code,

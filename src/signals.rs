@@ -39,21 +39,18 @@ impl Terminal {
         Self(rustix::termios::tcgetattr(std::io::stdin()).ok())
     }
 
-    /// Sets them again when a prompt of this program is still waiting. In
-    /// the background the terminal belongs to another program, and setting
-    /// it would stop this one.
-    pub fn restore(&self) {
+    /// Sets them again when a prompt of this program is still waiting, and
+    /// tells whether one was. In the background the terminal belongs to
+    /// another program, and setting it would stop this one.
+    pub fn restore(&self) -> bool {
         use rustix::termios::{OptionalActions, tcgetpgrp, tcsetattr};
 
         let stdin = std::io::stdin();
-        if let Some(saved) = &self.0
-            && crate::editor::has_terminal()
-            && tcgetpgrp(&stdin).is_ok_and(|group| group == rustix::process::getpgrp())
-        {
-            let _ = tcsetattr(&stdin, OptionalActions::Now, saved);
-            // rustyline has also switched bracketed paste on
-            crate::output::write_stdout("\x1b[?2004l");
-        }
+        self.0.as_ref().is_some_and(|saved| {
+            crate::editor::has_terminal()
+                && tcgetpgrp(&stdin).is_ok_and(|group| group == rustix::process::getpgrp())
+                && tcsetattr(&stdin, OptionalActions::Now, saved).is_ok()
+        })
     }
 }
 
@@ -67,7 +64,9 @@ impl Terminal {
         Self
     }
 
-    pub const fn restore(&self) {}
+    pub const fn restore(&self) -> bool {
+        false
+    }
 }
 
 /// Waits for a Ctrl-C that comes as a signal, for a prompt that reads its

@@ -208,7 +208,7 @@ Everything lives in `~/.config/meshcore/` on all platforms. Files are only writt
 
 ## Differences to the Python reference
 
-BLE works on Linux only, through BlueZ. `-P` asks for the PIN in the terminal, `--pin <pin>` takes it from the command line. The reference passes `-P` on to its library, which since meshcore 2.3.23 refuses it on Linux ("BLE PIN must be 1 to 6 digits"), so there only `--pin` pairs. A `--pin` that is not 1 to 6 digits ends both with that message, the reference with a traceback. The connection is closed however the program ends, also by SIGTERM or SIGHUP. The reference leaves it up after SIGTERM, and the device does not advertise meanwhile. A signal at a prompt also leaves the terminal as it was, where the reference leaves it without echo. A timer in the middle of its line then also sets the flood scope back, as the reference does only when it ends by itself or by Ctrl-C.
+BLE works on Linux only, through BlueZ. `-P` asks for the PIN in the terminal, `--pin <pin>` takes it from the command line. The reference passes `-P` on to its library, which since meshcore 2.3.23 refuses it on Linux ("BLE PIN must be 1 to 6 digits"), so there only `--pin` pairs. A `--pin` that is not 1 to 6 digits ends both with that message, the reference with a traceback. The connection is closed however the program ends, also by SIGTERM or SIGHUP. The reference leaves it up after SIGTERM, and the device does not advertise meanwhile. A timer in the middle of its line then also sets the flood scope back, as the reference does only when it ends by itself or by Ctrl-C.
 
 Fixed in this port, where the reference fails or prints wrong data:
 

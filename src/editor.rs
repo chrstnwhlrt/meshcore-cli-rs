@@ -401,7 +401,8 @@ async fn ask(prompt: &str, completion: Completion, history: Vec<String>, masked:
     let asked = tokio::task::spawn_blocking(move || {
         let mut editor = LineEditor::idle_or_new()?;
         let line = editor.ask(&prompt, completion, &history, masked);
-        editor.lend();
+        // not in place of the console's, which was lent meanwhile
+        lock(&IDLE).get_or_insert(editor);
         line
     });
     asked

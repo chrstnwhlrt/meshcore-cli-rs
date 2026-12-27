@@ -1,6 +1,6 @@
 //! Exit codes of the program, which are those of the reference: 0 when the
 //! commands ran, 1 for wrong options, a failed connection or a word that is
-//! no command, 130 after Ctrl-C.
+//! no command, 130 after Ctrl-C, 143 after SIGTERM.
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
@@ -123,9 +123,9 @@ fn commands_decide_the_exit_code() {
 }
 
 /// Starts the program with open input, waits until it printed "start" and
-/// sends it a Ctrl-C.
+/// sends it a signal.
 #[cfg(unix)]
-fn interrupted(args: &[&str]) -> (Child, BufReader<std::process::ChildStdout>) {
+fn signalled(signal: &str, args: &[&str]) -> (Child, BufReader<std::process::ChildStdout>) {
     let port = companion();
     let connect = ["-q", "-t", "127.0.0.1", "-p", &port, "echo", "start"];
     let mut child = program(&[&connect[..], args].concat())
@@ -139,9 +139,9 @@ fn interrupted(args: &[&str]) -> (Child, BufReader<std::process::ChildStdout>) {
     assert_eq!(line, "start\n");
     // the command after it has to be running
     std::thread::sleep(std::time::Duration::from_secs(2));
-    // the kill utility sends SIGINT without unsafe code
+    // the kill utility sends it without unsafe code
     let sent = Command::new("kill")
-        .args(["-INT", &child.id().to_string()])
+        .args([signal, &child.id().to_string()])
         .status()
         .expect("kill runs");
     assert!(sent.success());
@@ -150,18 +150,20 @@ fn interrupted(args: &[&str]) -> (Child, BufReader<std::process::ChildStdout>) {
 
 #[cfg(unix)]
 #[test]
-fn ctrl_c_ends_with_130() {
-    let (mut child, mut output) = interrupted(&["sleep", "60", "echo", "after"]);
-    let mut rest = String::new();
-    output.read_to_string(&mut rest).expect("the rest");
-    assert_eq!(rest, "\nExited cleanly\n");
-    assert_eq!(child.wait().expect("the end").code(), Some(130));
+fn signals_tell_their_number() {
+    for (signal, code, text) in [("-INT", 130, "\nExited cleanly\n"), ("-TERM", 143, "")] {
+        let (mut child, mut output) = signalled(signal, &["sleep", "60", "echo", "after"]);
+        let mut rest = String::new();
+        output.read_to_string(&mut rest).expect("the rest");
+        assert_eq!(rest, text);
+        assert_eq!(child.wait().expect("the end").code(), Some(code));
+    }
 }
 
 #[cfg(unix)]
 #[test]
 fn ctrl_c_at_a_prompt_ends_only_the_prompt() {
-    let (mut child, mut output) = interrupted(&["wait_key", "echo", "one", "wait_key"]);
+    let (mut child, mut output) = signalled("-INT", &["wait_key", "echo", "one", "wait_key"]);
     let mut line = String::new();
     output.read_line(&mut line).expect("the next line");
     assert_eq!(line, "one\n");
