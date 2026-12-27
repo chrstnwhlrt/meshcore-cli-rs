@@ -277,8 +277,9 @@ pub async fn print_disc_trace_to(
 
 /// Reads a password, showing stars for it; Ctrl-C and Ctrl-D cancel.
 async fn read_password(prompt: &str) -> Result<String, CmdError> {
-    let password = crate::editor::read_password(prompt).await;
-    password.map_err(|_| CmdError::Cancelled)
+    crate::editor::read_password(prompt)
+        .await
+        .map_err(|_| CmdError::Cancelled)
 }
 
 /// `login <name> <password>` (`$` asks for the password).

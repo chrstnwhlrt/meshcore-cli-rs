@@ -112,10 +112,10 @@ meshcore-cli-rs -s /dev/ttyUSB0 apply_to "t=2,u>1d,d" "cn trace"
 | Code | Meaning |
 |------|---------|
 | 0 | the commands ran, or chat mode ended (also with Ctrl-C) |
-| 1 | wrong options, no connection, nothing chosen with `-S`, a word that is no command or setting, an init script that cannot be read, output that cannot be written |
+| 1 | wrong options, no connection (in repeater mode also one that breaks), nothing chosen with `-S`, a word that is no command or setting, an init script that cannot be read, output that cannot be written |
 | 130 | ended by Ctrl-C (129 by SIGHUP, 143 by SIGTERM) |
 
-A word that is no command (or, after `set` and `get`, no setting) ends the program there: the commands after it do not run, and chat mode does not start. An error a command reports, such as an unknown contact or a missing argument, leaves the code at 0. At a prompt of a command, as in `wait_key`, Ctrl-C ends only the prompt.
+A word that is no command (or, after `set` and `get`, no setting) ends the program there: the commands after it do not run, and chat mode does not start. An error a command reports, such as an unknown contact or a missing argument, leaves the code at 0. Ctrl-C at a prompt does not end the program: after `wait_key` the next command runs, and at a password prompt the remaining commands are skipped. The code is 0 then.
 
 ### JSON
 
