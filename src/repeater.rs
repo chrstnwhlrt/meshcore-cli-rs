@@ -14,6 +14,7 @@ use crate::editor::{Completion, CompletionTree, LineEditor, StyledPrompt, closed
 use crate::help;
 use crate::output;
 use crate::paths;
+use crate::util::controls::strip;
 use crate::util::text::escape_ansi;
 use crate::util::time::{format_local, now_secs};
 use crate::util::{ansi, py};
@@ -178,7 +179,7 @@ impl Repeater {
         let line = py::rstrip(&self.read_line()?).to_string();
         Ok(line
             .strip_prefix("  -> > ")
-            .map_or_else(|| "Repeater".to_string(), str::to_string))
+            .map_or_else(|| "Repeater".to_string(), |name| strip(name, false)))
     }
 
     /// Asks the repeater for its firmware version.
@@ -196,7 +197,7 @@ impl Repeater {
         }
         let line = py::rstrip(&self.read_line()?).to_string();
         Ok(if line.starts_with("  -> ") {
-            line.chars().skip(6).collect()
+            strip(&line.chars().skip(6).collect::<String>(), false)
         } else {
             "unknown".to_string()
         })
@@ -293,7 +294,7 @@ impl Repeater {
             .ok()
             .filter(|&n| n > 0)
             .unwrap_or(4096);
-        let response = decode_ignore(&self.read(waiting)?);
+        let response = strip(&decode_ignore(&self.read(waiting)?), false);
         let mut result = true;
         if !response.is_empty() {
             for line in py::rstrip(&response).split('\n') {

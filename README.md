@@ -16,7 +16,7 @@ It is a port of [meshcore-cli](https://github.com/meshcore-dev/meshcore-cli), th
 
 ## Status
 
-The port follows meshcore-cli 1.6.19 (`ab6a305` from 2026-12-26), with meshcore_py 2.3.25 as the reference for the protocol.
+The port follows meshcore-cli 1.6.20 (`6648f54` from 2026-12-30), with meshcore_py 2.3.26 as the reference for the protocol.
 
 Devices are reached over a serial port (USB), TCP or BLE. BLE goes through BlueZ and is available on Linux only (feature `ble`, on by default); on other systems the BLE options are accepted and ignored.
 
@@ -107,6 +107,12 @@ meshcore-cli-rs -s /dev/ttyUSB0 apply_to "t=2,u>1d,d" "cn trace"
 
 `apply_to` takes the filter and the commands as two arguments, so both need quotes in a shell when they contain spaces or `>`.
 
+### Contacts
+
+A contact is given by its name, in upper or lower case, or by the first characters of its public key. A name that several contacts have, or that is also the start of another contact's key, is refused, and the error lists the keys of those contacts. From 12 characters on, which is what `lc` shows, the start of a key always counts before a name. In chat mode `to` with such a name keeps the current destination, and commands typed at a contact go to that very contact, whoever else has its name.
+
+Names, messages and replies come from the nodes of others. Control characters in them are removed before anything is shown, stored or handed to a program, so that a received text cannot drive the terminal. Messages keep their tabs and line breaks, and their further lines are indented so that none of them looks like a message of its own; JSON has the text without the indentation.
+
 ### Exit codes
 
 | Code | Meaning |
@@ -132,6 +138,7 @@ Chat mode starts when no command is given, with `-i`, or when the last argument 
 | `to ..`, `to ~`, `to !` | previous recipient, back to the node, sender of the last message |
 | text | message to the current contact or channel; at a repeater, room or sensor it is sent as a command, `send <text>` or a leading `"` sends a message instead |
 | `/<cmd>`, `/<name>/<cmd>`, `/<name> <text>` | command at node level, command or message for another contact |
+| `/public <text>` | message to the public channel; at node level also without the slash, while in a chat `public <text>` is the text of a message |
 | `!<text>` | reply to the last received message |
 | `$$<cmds>` | run the line like command line arguments |
 | `:<cmd>` | at node level: run a CLI command on the device |
@@ -199,7 +206,7 @@ Everything lives in `~/.config/meshcore/` on all platforms. Files are only writt
 | `<node name>.init` | commands run after connecting to this node |
 | `history`, `repeater_history`, `region_files_history` | input histories |
 | `<node name>.msgs` | received and sent messages, one JSON object per line |
-| `<public key>.pass` | password saved by `login` in chat mode, removed by `forget_password` (`fp`) |
+| `<public key>.pass` | password that worked for `login` in chat mode, readable only by its owner, removed by `forget_password` (`fp`) |
 | `scopes` | flood scope per channel, one `<channel name> <scope>` per line |
 | `<node name>.unread/` | messages held back by `mute` and `focus`, one file of JSON lines per contact or channel; made when needed, also without `~/.config/meshcore` |
 | `default_address` | address of the last BLE device, used when no device is given |
@@ -231,7 +238,7 @@ Fixed in this port, where the reference fails or prints wrong data:
 - `get custom` and `get <variable>` with `-j` print a failed request as `{"error": ...}`; the reference fails with a Python error.
 - `get private_key` on a device that does not export its key says so; the reference fails with a Python error.
 - `sync_time` (also `st` and `clock sync`) reports a timeout or an error reply without a code like any other error and goes on with the next command. The reference fails there with a Python error and skips the commands after it.
-- The node's own name and position follow `set name`, `set coords`, `set lat` and `set lon` at once: in the chat prompt, for `to` and `to <own name>`, in the message log and in the distances of `lc`, and `set lat` and `set lon` keep the other coordinate as last set. The reference keeps the values it read at the last `APP_START` (`infos` and the `get` commands read them again), so until then it shows the old name and measures from the old position, and `set lon 8 set lat 50` puts the old longitude back.
+- The node's own name follows `set name` at once: in the chat prompt, for `to` and `to <own name>` and in the message log. The reference keeps the name it read at the last `APP_START` (`infos` and the `get` commands read it again), so until then it shows the old one.
 - `set tx` takes values up to 127. The reference sends larger ones too, and the device reads only their lowest byte, so 276 sets 20 dBm.
 - `set radio` rounds the frequency to whole kHz and the bandwidth to whole Hz. The reference cuts off the rest after a float multiplication, so it sets 869.462 MHz for 869.4625 and 512.001 MHz for 512.002.
 - `add_contact` with a key that is not 32 bytes long reports the command format. The reference sends it, and the device reads the fields after the key into it.
@@ -249,7 +256,7 @@ Fixed in this port, where the reference fails or prints wrong data:
 Behaves differently on purpose:
 
 - A wrong password is reported at once ("Login failed"). meshcore_py waits for the timeout, because it only listens for a successful login.
-- `msgs_subscribe` and chat mode fetch all waiting messages and show them before the next command runs. meshcore_py fetches one and leaves the rest until the device announces new messages.
+- `msgs_subscribe` and chat mode fetch all waiting messages and show them before the next command runs. meshcore_py fetches them in the background, so the output of the next commands can come between them, and a program that ends meanwhile shows only some of them or none. A handler for `msgs` gets them only if it is attached before `msgs_subscribe`.
 - `get max_attempts` exists next to `set max_attempts`.
 - A contact timeout of `nan` or `inf` (`contact_timeout`, `set timeout`) shows as `null` in JSON (`contact_info`, `timers`); the reference writes `NaN` and `Infinity` there, which JSON does not have.
 - Whole numbers beyond 64 bits are refused with "int too big to convert". Python reads them and fails only when it packs them for the device, partly with another message, or takes them as they are, for example as a retry count or the count of `timer -n`.

@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::app::{App, Target, to_value, vint, vstr};
 use crate::output;
 use crate::util::ansi;
+use crate::util::controls::indent_lines;
 use crate::util::json::dumps;
 use crate::util::text::escape_ansi;
 use crate::util::time::format_print_timestamp;
@@ -128,7 +129,7 @@ pub fn format_message(app: &App, data: &Value, json_output: bool, end: &str) -> 
     match vstr(data, "type").as_str() {
         "PRIV" => {
             let prefix = vstr(data, "pubkey_prefix");
-            let contact = app.mc.get_contact_by_key_prefix(&prefix);
+            let contact = app.contact_by_key_prefix(&prefix);
             let mut disp = String::new();
             let name = if let Some(c) = &contact {
                 app.state().last_node = Some(Target::Contact(Box::new(c.clone())));
@@ -147,7 +148,7 @@ pub fn format_message(app: &App, data: &Value, json_output: bool, end: &str) -> 
             disp.push_str(&name);
             if data.get("signature").is_some() {
                 let signature = vstr(data, "signature");
-                match app.mc.get_contact_by_key_prefix(&signature) {
+                match app.contact_by_key_prefix(&signature) {
                     Some(sender) => {
                         let _ = write!(disp, "/{}{}", ansi::BLUE, sender.name);
                     }
@@ -162,12 +163,13 @@ pub fn format_message(app: &App, data: &Value, json_output: bool, end: &str) -> 
             } else {
                 ansi::END
             });
-            let _ = write!(disp, ": {}", vstr(data, "text"));
+            let _ = write!(disp, ": {}", indent_lines(&vstr(data, "text")));
             finish(disp)
         }
         "CHAN" => {
             let disp = channel_prefix(app, data, &path_str);
-            finish(format!("{disp}{}: {}", ansi::END, vstr(data, "text")))
+            let text = indent_lines(&vstr(data, "text"));
+            finish(format!("{disp}{}: {text}", ansi::END))
         }
         "DATA" => {
             if !settings.display_channel_data {
@@ -294,8 +296,7 @@ fn handle_log_rx(app: &App, payload: &Value) {
         let name = if payload.get("adv_name").is_some() {
             vstr(payload, "adv_name")
         } else {
-            app.mc
-                .get_contact_by_key_prefix(&key)
+            app.contact_by_key_prefix(&key)
                 .map_or_else(|| key.chars().take(12).collect(), |c| c.name.clone())
         };
         let ts_str = format_print_timestamp(&settings.timestamp, vint(payload, "adv_timestamp"))
@@ -356,8 +357,7 @@ fn handle_advert(app: &App, key: &str) {
         dumps(&json!({"event": "advert", "public_key": key}))
     } else {
         let name = app
-            .mc
-            .get_contact_by_key_prefix(key)
+            .contact_by_key_prefix(key)
             .map_or_else(|| "<Unknown Contact>".to_string(), |c| c.name.clone());
         format!("Got advert from {name} [{key}]")
     };
@@ -374,8 +374,7 @@ fn handle_path_update(app: &App, key: &str) {
         dumps(&json!({"event": "path_update", "public_key": key}))
     } else {
         let name = app
-            .mc
-            .get_contact_by_key_prefix(key)
+            .contact_by_key_prefix(key)
             .map_or_else(|| "<Unknown Contact>".to_string(), |c| c.name.clone());
         format!("Got path update for {name} [{key}]")
     };

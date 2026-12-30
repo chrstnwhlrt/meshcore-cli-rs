@@ -87,9 +87,7 @@ impl Nav {
 fn refresh(app: &App, target: Option<&Target>) -> Option<Target> {
     match target {
         Some(Target::Contact(c)) => Some(Target::Contact(Box::new(
-            app.mc
-                .contact(&c.public_key)
-                .unwrap_or_else(|| (**c).clone()),
+            app.contact(&c.public_key).unwrap_or_else(|| (**c).clone()),
         ))),
         other => other.cloned(),
     }
@@ -233,7 +231,7 @@ fn expand_alias(app: &App, contact: Option<&Target>, line: &str) -> Result<Strin
 
 /// Fetches the contact list with a progress display (`get_contacts`).
 async fn fetch_contacts_animated(app: &App) {
-    if !app.mc.contacts().is_empty() {
+    if !app.contacts().is_empty() {
         return;
     }
     output::print("Fetching contacts ");
@@ -1047,7 +1045,10 @@ async fn goto(app: &Arc<App>, dest: &str, nav: &mut Nav, sink: &mut Sink) -> Res
             }
             _ => None,
         };
-        if dest == "public" {
+        if app.is_ambiguous(&dest) {
+            // the reference keeps the current recipient
+            new_contact = nav.contact.clone();
+        } else if dest == "public" {
             let name = app
                 .cached_channel_name(0)
                 .unwrap_or_else(|| "public".to_string());
@@ -1194,7 +1195,10 @@ pub async fn process_line(
         sink.write(&format!("{name}\n"));
     } else if line.starts_with('/') {
         last_ack = process_slash_cmd(app, &line, nav.scope.clone(), json, sink, end).await?;
-    } else if let Some(text) = line.strip_prefix("public ") {
+    } else if nav.contact.is_none()
+        && let Some(text) = line.strip_prefix("public ")
+    {
+        // in a chat this is the text of a message, "/public" sends there
         let args = vec!["public".to_string(), text.to_string()];
         process_cmds(app, &args, json, sink, "\n").await;
     } else if let Some(text) = line.strip_prefix('!') {
@@ -1321,7 +1325,7 @@ async fn chat_line(
         return Ok(true);
     }
     if line == "list" {
-        let names: Vec<String> = app.mc.contacts().iter().map(|c| c.name.clone()).collect();
+        let names: Vec<String> = app.contacts().iter().map(|c| c.name.clone()).collect();
         sink.write(&format!("{}\n", names.join(", ")));
         return Ok(true);
     }
@@ -1351,7 +1355,8 @@ async fn chat_line(
                 chat_msg(app, &Recipient::Contact(contact.clone()), &text, sink, end).await
             }
             2..=4 => {
-                let args = vec!["cmd".to_string(), contact.name.clone(), line.to_string()];
+                let key = contact.public_key.to_string();
+                let args = vec!["cmd".to_string(), key, line.to_string()];
                 process_cmds(app, &args, json, sink, end).await;
                 Ok(true)
             }
@@ -1385,6 +1390,7 @@ async fn process_slash_cmd(
         }
         let rest = line.split_once(' ').map(|(_, r)| r.to_string());
         let contact = app.contact_from_arg(&dest).await;
+        let ambiguous = contact.is_none() && app.is_ambiguous(&dest);
         if let (Some(text), Some(contact)) = (&rest, contact) {
             if matches!(contact_type(&contact), 1 | 3) {
                 // the reference drops the ack here, the prompt stays as it is
@@ -1392,8 +1398,14 @@ async fn process_slash_cmd(
             } else {
                 sink.write("Can only send msg to chan, client or room\n");
             }
+        } else if ambiguous {
+            // nothing is sent, not to a channel of that name either
         } else if let (Some(text), Some(channel)) = (&rest, app.channel_by_name(&dest).await) {
             chat_chan_msg(app, channel.index, text, sink, end).await?;
+        } else if let (Some(text), "public") = (&rest, dest.as_str()) {
+            // the whole line, as at root
+            let cmds = ["public".to_string(), text.clone()];
+            process_cmds(app, &cmds, json, sink, "\n").await;
         } else if let Ok(cmds) = shlex::split(&line[1..]) {
             process_cmds(app, &cmds, json, sink, "\n").await;
         } else {
@@ -1427,7 +1439,8 @@ async fn process_slash_cmd(
                         )
                         .await?;
                     } else {
-                        let args = vec!["cmd".to_string(), contact.name.clone(), cmdline];
+                        let key = contact.public_key.to_string();
+                        let args = vec!["cmd".to_string(), key, cmdline];
                         process_cmds(app, &args, json, sink, "\n").await;
                     }
                 }

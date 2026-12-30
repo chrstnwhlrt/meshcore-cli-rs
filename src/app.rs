@@ -17,10 +17,52 @@ use serde_json::Value;
 use crate::handlers::Handlers;
 use crate::paths;
 use crate::timers::Timers;
+use crate::util::controls;
 
-/// Converts a library value into the payload dict the reference prints.
+/// Converts a library value into the payload dict the reference prints,
+/// without the control characters a radio may have sent in it: every event
+/// is cleaned before anything sees it (`strip_received_controls`).
 pub fn to_value<T: Serialize + ?Sized>(value: &T) -> Value {
-    serde_json::to_value(value).unwrap_or(Value::Null)
+    controls::strip_value(serde_json::to_value(value).unwrap_or(Value::Null))
+}
+
+/// A contact of the library without control characters in its name. Written
+/// back to the device, it has the clean name there too, as in the reference.
+fn cleaned(mut contact: Contact) -> Contact {
+    contact.name = controls::strip(&contact.name, true);
+    contact
+}
+
+/// The contacts `arg` can mean (`contact_matches`): the one whose key starts
+/// with it, or those with that name. More than one makes it ambiguous.
+fn contact_matches(contacts: &[Contact], arg: &str) -> Vec<Contact> {
+    let is_key = !arg.is_empty() && arg.chars().all(|c| c.is_ascii_hexdigit());
+    let prefix = arg.to_ascii_lowercase();
+    let has_key = |c: &&Contact| is_key && c.public_key.to_string().starts_with(&prefix);
+    let by_key = contacts.iter().find(has_key);
+    // as many characters as the lists show are taken as a key
+    if let Some(contact) = by_key
+        && arg.len() >= 12
+    {
+        return vec![contact.clone()];
+    }
+    let name = arg.to_lowercase();
+    let mut matches: Vec<Contact> = contacts
+        .iter()
+        .filter(|c| c.name.to_lowercase() == name)
+        .cloned()
+        .collect();
+    if matches.is_empty() {
+        matches.extend(by_key.cloned());
+    } else {
+        // a name that is also the start of someone else's key
+        for contact in contacts.iter().filter(has_key) {
+            if !matches.contains(contact) {
+                matches.push(contact.clone());
+            }
+        }
+    }
+    matches
 }
 
 /// String field of a payload dict (empty when missing).
@@ -48,6 +90,12 @@ pub fn vint(v: &Value, key: &str) -> i64 {
 pub fn vf64(v: &Value, key: &str) -> f64 {
     v.get(key).and_then(Value::as_f64).unwrap_or(0.0)
 }
+
+/// How often a channel slot is asked for again after an error.
+const CHANNEL_RETRIES: u32 = 5;
+
+/// The wait before that.
+const CHANNEL_RETRY_WAIT: Duration = Duration::from_millis(200);
 
 /// Settings changeable with `set` (display and behaviour).
 #[derive(Debug, Clone)]
@@ -340,6 +388,9 @@ pub struct App {
     /// chat), Python's `KeyboardInterrupt`: the command handler around it
     /// reports "Cancelled", or else the chat ends.
     pub interrupted: AtomicBool,
+    /// Set by a login that worked: the chat clears it before its `login`
+    /// and stores the password only if it is set after it.
+    pub logged_in: AtomicBool,
     /// How many scripts are running, one inside the other.
     pub script_depth: AtomicUsize,
 }
@@ -363,6 +414,7 @@ impl App {
             messages_shown: tokio::sync::watch::Sender::new(0),
             has_cli_cmd: AtomicBool::new(false),
             interrupted: AtomicBool::new(false),
+            logged_in: AtomicBool::new(false),
             script_depth: AtomicUsize::new(0),
         }
     }
@@ -398,18 +450,69 @@ impl App {
         self.mc.self_info().map_or(Value::Null, |i| to_value(&i))
     }
 
+    /// The device's contacts, their names without control characters.
+    #[must_use]
+    pub fn contacts(&self) -> Vec<Contact> {
+        self.mc.contacts().into_iter().map(cleaned).collect()
+    }
+
+    /// The contact with this key.
+    #[must_use]
+    pub fn contact(&self, key: &PublicKey) -> Option<Contact> {
+        self.mc.contact(key).map(cleaned)
+    }
+
+    /// The first contact whose key starts with `prefix`.
+    #[must_use]
+    pub fn contact_by_key_prefix(&self, prefix: &str) -> Option<Contact> {
+        self.mc.get_contact_by_key_prefix(prefix).map(cleaned)
+    }
+
+    /// The contacts waiting to be added.
+    #[must_use]
+    pub fn pending_contacts(&self) -> Vec<Contact> {
+        self.mc
+            .pending_contacts()
+            .into_iter()
+            .map(cleaned)
+            .collect()
+    }
+
+    /// Takes a contact out of the ones waiting to be added.
+    #[must_use]
+    pub fn pop_pending_contact(&self, key: &PublicKey) -> Option<Contact> {
+        self.mc.pop_pending_contact(key).map(cleaned)
+    }
+
     /// Finds a contact by key prefix or name (`get_contact_from_arg`), an
-    /// external value in `arg` put back first.
+    /// external value in `arg` put back first. Several that fit are
+    /// reported, and none of them is taken.
     pub async fn contact_from_arg(&self, arg: &str) -> Option<Contact> {
         let arg = &crate::util::external::expand(arg);
         let _ = self.mc.ensure_contacts(false).await;
-        if !arg.is_empty()
-            && arg.chars().all(|c| c.is_ascii_hexdigit())
-            && let Some(contact) = self.mc.get_contact_by_key_prefix(arg)
-        {
-            return Some(contact);
+        let mut matches = contact_matches(&self.contacts(), arg);
+        if matches.len() > 1 {
+            let found: Vec<String> = matches
+                .iter()
+                .map(|c| {
+                    let key: String = c.public_key.to_string().chars().take(12).collect();
+                    format!("{} [{key}]", crate::util::json::py_repr_str(&c.name))
+                })
+                .collect();
+            log::error!(
+                "'{arg}' matches several contacts, use the key instead : {}",
+                found.join(", ")
+            );
+            return None;
         }
-        self.mc.get_contact_by_name(arg)
+        matches.pop()
+    }
+
+    /// Whether several contacts fit `arg` (`is_ambiguous`), so that
+    /// [`contact_from_arg`](Self::contact_from_arg) took none.
+    #[must_use]
+    pub fn is_ambiguous(&self, arg: &str) -> bool {
+        contact_matches(&self.contacts(), &crate::util::external::expand(arg)).len() > 1
     }
 
     /// A contact as the reference prints it: its payload dict, which also
@@ -460,15 +563,32 @@ impl App {
             crate::output::print("Fetching channels ");
         }
         let mut channels = Vec::new();
-        for idx in 0..=u8::MAX {
-            match self.mc.get_channel(idx).await {
-                Ok(info) => {
-                    channels.push(ChannelEntry::from_value(to_value(&info)));
-                    if anim {
-                        crate::output::print(".");
+        'slots: for idx in 0..=u8::MAX {
+            let mut failures = 0;
+            let info = loop {
+                match self.mc.get_channel(idx).await {
+                    Ok(info) => break info,
+                    // "not found" or "unsupported" is the end of the list,
+                    // anything else a stray error of another command
+                    Err(meshcore::Error::Device(code)) if matches!(code.code(), 1 | 2) => {
+                        break 'slots;
+                    }
+                    Err(e) => {
+                        failures += 1;
+                        // without any answer the link is gone
+                        let answered =
+                            matches!(e, meshcore::Error::Device(_) | meshcore::Error::Protocol(_));
+                        if !answered || failures > CHANNEL_RETRIES {
+                            log::warn!("Channel list is incomplete, stopped at {idx}");
+                            break 'slots;
+                        }
+                        tokio::time::sleep(CHANNEL_RETRY_WAIT).await;
                     }
                 }
-                Err(_) => break,
+            };
+            channels.push(ChannelEntry::from_value(to_value(&info)));
+            if anim {
+                crate::output::print(".");
             }
         }
         if anim {
@@ -577,8 +697,7 @@ impl App {
             if kind == "PRIV" {
                 let prefix = vstr(&Value::Object(map.clone()), "pubkey_prefix");
                 let name = self
-                    .mc
-                    .get_contact_by_key_prefix(&prefix)
+                    .contact_by_key_prefix(&prefix)
                     .map_or(prefix, |c| c.name.clone());
                 map.insert("name".into(), Value::String(name.clone()));
                 map.insert("sender".into(), Value::String(name));
@@ -628,6 +747,61 @@ mod tests {
         assert_eq!(vint(&v, "f"), 1);
         assert!((vf64(&v, "f") - 1.5).abs() < f64::EPSILON);
         assert_eq!(vint(&v, "missing"), 0);
+    }
+
+    /// A contact whose key starts with these bytes.
+    fn contact(key: &[u8], name: &str) -> Contact {
+        let mut bytes = [0x11; 32];
+        bytes[..key.len()].copy_from_slice(key);
+        Contact::new(PublicKey::new(bytes), meshcore::ContactType::Repeater, name)
+    }
+
+    /// The names of the contacts that fit, by the reference's tests.
+    fn fits(contacts: &[Contact], arg: &str) -> Vec<String> {
+        let found = contact_matches(contacts, arg);
+        found.into_iter().map(|c| c.name).collect()
+    }
+
+    #[test]
+    fn contacts_by_key_or_name() {
+        let contacts = [
+            contact(&[0xca, 0xfe], "other"),
+            contact(&[0x9a], "Cafe"),
+            contact(&[1], "Node"),
+            contact(&[2], "node"),
+        ];
+        // a name that is also the start of another key, and one of two
+        assert_eq!(fits(&contacts, "Cafe"), ["Cafe", "other"]);
+        assert_eq!(fits(&contacts, "NODE"), ["Node", "node"]);
+        // the start of a key alone, in either case
+        assert_eq!(fits(&contacts, "caf"), ["other"]);
+        assert_eq!(fits(&contacts, "CAFE11"), ["other"]);
+        assert_eq!(fits(&contacts, "other"), ["other"]);
+        assert_eq!(fits(&contacts, ""), Vec::<String>::new());
+        assert_eq!(fits(&contacts, "nobody"), Vec::<String>::new());
+        // its own key does not make a name ambiguous
+        assert_eq!(fits(&[contact(&[0xca, 0xfe], "Cafe")], "cafe"), ["Cafe"]);
+        // several keys with the same start: the first one, as before
+        let same = [contact(&[0xca, 1], "a1"), contact(&[0xca, 2], "a2")];
+        assert_eq!(fits(&same, "ca"), ["a1"]);
+    }
+
+    #[test]
+    fn a_long_key_counts_before_a_name() {
+        let named = contact(&[0x77], "cafe11111111");
+        let contacts = [contact(&[0xca, 0xfe], "other"), named];
+        assert_eq!(fits(&contacts, "cafe11111111"), ["other"]);
+        assert_eq!(fits(&contacts, "cafe1111111"), ["other"]);
+        assert_eq!(fits(&contacts, "cafe11111112"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn contacts_and_payloads_lose_control_characters() {
+        let contact = cleaned(contact(&[1], "Al\x1b[2Jice\n"));
+        assert_eq!(contact.name, "Al[2Jice");
+        assert_eq!(vstr(&to_value(&contact), "adv_name"), "Al[2Jice");
+        let payload = to_value(&json!({"text": "a\x07\n\tb", "scope": "a\x07\n\tb"}));
+        assert_eq!(payload, json!({"text": "a\n\tb", "scope": "ab"}));
     }
 
     #[test]

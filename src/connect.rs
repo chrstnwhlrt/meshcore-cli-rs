@@ -288,6 +288,13 @@ pub struct BleEntry {
     pub name: String,
 }
 
+impl BleEntry {
+    /// The name without control characters: any device nearby may choose it.
+    fn shown_name(&self) -> String {
+        crate::util::controls::strip(&self.name, true)
+    }
+}
+
 /// Scans for `MeshCore` BLE devices for `timeout` seconds.
 #[cfg(all(feature = "ble", target_os = "linux"))]
 async fn ble_scan(timeout: f64) -> Result<Vec<BleEntry>, meshcore::Error> {
@@ -317,7 +324,7 @@ pub async fn list_devices(timeout: f64, repeater_mode: bool) {
             Ok(devices) if devices.is_empty() => output::println(" No ble device found"),
             Ok(devices) => {
                 for d in devices {
-                    output::println(&format!(" {}  {}", d.address, d.name));
+                    output::println(&format!(" {}  {}", d.address, d.shown_name()));
                 }
             }
             Err(e) => {
@@ -352,7 +359,7 @@ pub async fn select_device(timeout: f64, repeater_mode: bool) -> Option<Selectio
                 for d in devices {
                     choices.push((
                         Selection::Ble(d.address.clone()),
-                        format!("{} {}", pad_right(&d.address, 22), d.name),
+                        format!("{} {}", pad_right(&d.address, 22), d.shown_name()),
                     ));
                 }
             }
@@ -724,7 +731,7 @@ async fn scan_for(address: &str, timeout: f64) -> Result<Option<BleEntry>, ()> {
     };
     let found = pick_device(&devices, address);
     match &found {
-        Some(d) => log::info!("Found device {} {}", d.name, d.address),
+        Some(d) => log::info!("Found device {} {}", d.shown_name(), d.address),
         None => log::info!("Couldn't find device {address}"),
     }
     Ok(found)

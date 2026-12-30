@@ -154,6 +154,8 @@ pub async fn process_contact_chat_line(
         return Ok(false);
     }
     let name = contact.name.clone();
+    // commands get the whole key: another contact may have the same name
+    let key = contact.public_key.to_string();
     let value = to_value(contact);
     let mut line = line.to_string();
 
@@ -167,18 +169,18 @@ pub async fn process_contact_chat_line(
     }
 
     if let Some(cmd) = line.strip_prefix(':') {
-        let args = vec!["cmd".to_string(), name, cmd.to_string()];
+        let args = vec!["cmd".to_string(), key, cmd.to_string()];
         process_cmds(app, &args, json, sink, "\n").await;
         return Ok(true);
     }
     if line == "reset path" {
-        let args = vec!["reset_path".to_string(), name];
+        let args = vec!["reset_path".to_string(), key];
         process_cmds(app, &args, json, sink, "\n").await;
         return Ok(true);
     }
     if line.starts_with("contact_key") || line.starts_with("ck") {
         let first = line.split(' ').next().unwrap_or_default();
-        let mut key = vstr(&value, "public_key");
+        let mut key = key;
         if line.starts_with("contact_key:") || line.starts_with("ck:") {
             let len_text = first.split(':').nth(1).unwrap_or_default();
             let len = match crate::util::py::int(len_text, 10) {
@@ -261,7 +263,7 @@ pub async fn process_contact_chat_line(
             .next()
             .unwrap_or_default()
             .to_string();
-        let out = capture(app, &[cmd, name], json).await;
+        let out = capture(app, &[cmd, key], json).await;
         process_second(app, contact, &line, inside, json, sink, end, out).await?;
         return Ok(true);
     }
@@ -299,7 +301,7 @@ pub async fn process_contact_chat_line(
                 || line.starts_with("get acl")))
     {
         let words: Vec<&str> = line.split(' ').collect();
-        let mut args = vec![format!("req_{}", words.get(1).unwrap_or(&"")), name];
+        let mut args = vec![format!("req_{}", words.get(1).unwrap_or(&"")), key];
         args.extend(words.iter().skip(2).map(|w| (*w).to_string()));
         if line.starts_with("get mma ") && args.len() < 4 {
             args.push("0".to_string());
@@ -321,8 +323,10 @@ pub async fn process_contact_chat_line(
             Ok(perm) => perm,
             Err(e) => return Err(super::Raised::Value(e)),
         };
-        let key = if let Some(ct) = app.contact_from_arg(target).await {
+        let target_key = if let Some(ct) = app.contact_from_arg(target).await {
             ct.public_key.to_string()
+        } else if app.is_ambiguous(target) {
+            return Ok(true);
         } else {
             let self_key = vstr(&app.self_info_value(), "public_key");
             if target == "self" || self_key.starts_with(target.as_str()) {
@@ -331,7 +335,8 @@ pub async fn process_contact_chat_line(
                 target.clone()
             }
         };
-        let args = vec!["cmd".to_string(), name, format!("setperm {key} {perm}")];
+        let command = format!("setperm {target_key} {perm}");
+        let args = vec!["cmd".to_string(), key, command];
         process_cmds(app, &args, json, sink, "\n").await;
         return Ok(true);
     }
@@ -372,7 +377,7 @@ pub async fn process_contact_chat_line(
             // a timer on this contact; a -c given after it still counts
             let mut args = crate::util::shlex::split(&line)
                 .map_err(|e| super::Raised::Value(e.to_string()))?;
-            args.insert(1, format!("-c{name}"));
+            args.insert(1, format!("-c{key}"));
             process_cmds(app, &args, json, sink, "\n").await;
             return Ok(true);
         }
@@ -391,7 +396,7 @@ pub async fn process_contact_chat_line(
             } else {
                 rest.to_string()
             };
-            let args = vec![first, name, text];
+            let args = vec![first, key, text];
             process_cmds(app, &args, json, sink, "\n").await;
             return Ok(true);
         }
@@ -404,7 +409,7 @@ pub async fn process_contact_chat_line(
             };
             let args = vec![
                 words[0].to_string(),
-                name,
+                key,
                 words[1].to_string(),
                 (*deltas).to_string(),
             ];
@@ -440,14 +445,35 @@ pub async fn process_contact_chat_line(
         if words.len() < 3 {
             words.push("0".to_string());
         }
-        let args = vec![words[0].clone(), name, words[1].clone(), words[2].clone()];
+        let args = vec![words[0].clone(), key, words[1].clone(), words[2].clone()];
         process_cmds(app, &args, json, sink, "\n").await;
         return Ok(true);
     }
     Ok(false)
 }
 
-/// `login` inside a contact: uses the stored password or asks for one.
+/// Leaves a password file to its owner, as far as that is possible.
+fn make_private(file: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+}
+
+/// Writes a password into a file that only its owner may read.
+fn store_password(file: &std::path::Path, password: &str) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::io::Write::write_all(&mut options.open(file)?, password.as_bytes())
+}
+
+/// `login` inside a contact: uses the stored password or asks for one, which
+/// is stored when it worked.
 ///
 /// # Errors
 ///
@@ -470,6 +496,8 @@ async fn login_with_stored_password(
     };
     let mut password = String::new();
     if let Some(file) = password_file.as_ref().filter(|f| f.exists()) {
+        // it may have been left readable by others
+        make_private(file);
         // f.readline().strip()
         let content = crate::util::py::read_text(file, crate::util::py::TextRead::Lines)
             .map_err(|e| file_error(file, e))?;
@@ -478,7 +506,8 @@ async fn login_with_stored_password(
             .map(|l| crate::util::py::strip(l).to_string())
             .unwrap_or_default();
     }
-    if password.is_empty() {
+    let typed = password.is_empty();
+    if typed {
         sink.flush();
         let prompt = format!("Password for {}: ", contact.name);
         password = match crate::editor::read_password(&prompt).await {
@@ -493,13 +522,18 @@ async fn login_with_stored_password(
                 return Ok(());
             }
         };
-        if let Some(file) = &password_file {
-            std::fs::write(file, &password)
-                .map_err(|e| file_error(file, crate::util::py::TextError::Io(e)))?;
-        }
     }
-    let args = vec!["login".to_string(), contact.name.clone(), password];
+    app.logged_in.store(false, Ordering::Relaxed);
+    let key = contact.public_key.to_string();
+    let args = vec!["login".to_string(), key, password.clone()];
     process_cmds(app, &args, json, sink, "\n").await;
+    if typed
+        && app.logged_in.load(Ordering::Relaxed)
+        && let Some(file) = &password_file
+    {
+        store_password(file, &password)
+            .map_err(|e| file_error(file, crate::util::py::TextError::Io(e)))?;
+    }
     Ok(())
 }
 
@@ -650,7 +684,7 @@ pub async fn apply_command_to_contacts(
     }
     let mut count = 0;
     let mut has_prev = false;
-    for contact in app.mc.contacts() {
+    for contact in app.contacts() {
         // Ctrl-C at a prompt ends the whole command, summary included
         if app.interrupted.load(Ordering::Relaxed) {
             return Ok(());
@@ -674,7 +708,7 @@ pub async fn apply_command_to_contacts(
         {
             // handled
         } else if line == "remove_contact" {
-            let args = vec![line.to_string(), contact.name.clone()];
+            let args = vec![line.to_string(), contact.public_key.to_string()];
             Box::pin(process_cmds(app, &args, json, &mut buffer, "")).await;
         } else if line.starts_with("send") || line.starts_with('"') {
             let text = crate::util::text::send_text(line).unwrap_or(line);
@@ -688,7 +722,11 @@ pub async fn apply_command_to_contacts(
             .await
             .map_err(FilterError::Raised)?;
         } else if matches!(contact_type(&contact), 2..=4) {
-            let args = vec!["cmd".to_string(), contact.name.clone(), line.to_string()];
+            let args = vec![
+                "cmd".to_string(),
+                contact.public_key.to_string(),
+                line.to_string(),
+            ];
             Box::pin(process_cmds(app, &args, json, &mut buffer, "")).await;
             // wait for the reply of the command
             app.mc
@@ -772,6 +810,26 @@ mod tests {
             ))
         );
         assert_eq!(Filter::parse("all", 0.0).unwrap(), Filter::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn passwords_are_stored_for_the_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let file = std::env::temp_dir().join(format!("mccli-pass-{}", std::process::id()));
+        let mode = || std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        let _ = std::fs::remove_file(&file);
+        store_password(&file, "secret").unwrap();
+        assert_eq!(mode(), 0o600);
+        // one left readable by others by an earlier version
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        make_private(&file);
+        assert_eq!(mode(), 0o600);
+        store_password(&file, "x").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
+        std::fs::remove_file(&file).unwrap();
+        // no file, no matter
+        make_private(&file);
     }
 
     #[test]

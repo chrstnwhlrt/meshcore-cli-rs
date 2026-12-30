@@ -165,6 +165,7 @@ pub async fn cli(c: &mut Ctx<'_>) -> CmdResult {
     match c.app.mc.run_cli_command(&command).await {
         Err(e) => c.line(&format!("Error sending cli command: {e}")),
         Ok(text) => {
+            let text = crate::util::controls::strip(&text, false);
             if c.json {
                 c.json_line(&json!({"text": text}));
             } else {

@@ -248,7 +248,9 @@ fn take_unhidden(app: &App) -> Result<Vec<Value>, String> {
         }
         let shown = format!("{dir}{name}");
         for line in read_lines(&path, &shown)? {
-            messages.push(crate::util::json::py_loads(&line)?);
+            // a file of an earlier version may still hold control characters
+            let message = crate::util::json::py_loads(&line)?;
+            messages.push(crate::util::controls::strip_value(message));
         }
         std::fs::remove_file(&path).map_err(|e| py::os_error(&e, Some(&shown)))?;
         if let Some(counts) = app.state().unread.counts.as_mut() {
@@ -329,8 +331,7 @@ fn chat_name(app: &App, key: &str) -> String {
             .find(|c| format!("ch{}", c.index) == key)
             .map_or_else(|| key.to_string(), |c| c.name.clone());
     }
-    app.mc
-        .get_contact_by_key_prefix(key)
+    app.contact_by_key_prefix(key)
         .map_or_else(|| key.to_string(), |c| c.name.clone())
 }
 

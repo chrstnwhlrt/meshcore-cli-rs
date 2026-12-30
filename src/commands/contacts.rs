@@ -236,7 +236,7 @@ pub async fn list(c: &mut Ctx<'_>, reload: bool) -> CmdResult {
 
 /// `pending_contacts`.
 pub fn pending_contacts(c: &mut Ctx<'_>) -> usize {
-    let pending = c.app.mc.pending_contacts();
+    let pending = c.app.pending_contacts();
     if c.json {
         let mut map = serde_json::Map::new();
         for contact in &pending {
@@ -262,11 +262,11 @@ pub async fn add_pending(c: &mut Ctx<'_>) -> CmdResult {
     let mut contact = PublicKey::from_hex(&arg)
         .ok()
         .filter(|key| key.to_string() == arg)
-        .and_then(|key| mc.pop_pending_contact(&key));
+        .and_then(|key| c.app.pop_pending_contact(&key));
     if contact.is_none()
-        && let Some(found) = mc.pending_contacts().into_iter().find(|p| p.name == arg)
+        && let Some(found) = c.app.pending_contacts().into_iter().find(|p| p.name == arg)
     {
-        contact = mc.pop_pending_contact(&found.public_key);
+        contact = c.app.pop_pending_contact(&found.public_key);
     }
     match contact {
         None => {
@@ -486,10 +486,13 @@ pub async fn advert_path(c: &mut Ctx<'_>) -> CmdResult {
     let arg = c.arg(1)?.to_string();
     let mut key = c.app.contact_from_arg(&arg).await.map(|ct| ct.public_key);
     if key.is_none() {
+        if c.app.is_ambiguous(&arg) {
+            c.early_return = true;
+            return Ok(1);
+        }
         // the reference keeps the last pending contact that matches
         key = c
             .app
-            .mc
             .pending_contacts()
             .into_iter()
             .rfind(|p| p.name == arg || p.public_key.to_string().starts_with(&arg))

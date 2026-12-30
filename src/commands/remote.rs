@@ -308,6 +308,9 @@ pub async fn login_contact(c: &mut Ctx<'_>, contact: &Contact, password: &str) {
         .await
     {
         Ok(_) => {
+            c.app
+                .logged_in
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             if c.json {
                 c.json_indent(&json!({"login_success": true}));
             } else {
@@ -499,7 +502,7 @@ pub async fn node_discover(c: &mut Ctx<'_>) -> CmdResult {
     {
         let node = to_value(&event);
         let key = vstr(&node, "pubkey");
-        if key.len() == 64 && c.app.mc.get_contact_by_key_prefix(&key).is_none() {
+        if key.len() == 64 && c.app.contact_by_key_prefix(&key).is_none() {
             new_nodes.push(node.clone());
         }
         found.push(node);
@@ -512,7 +515,7 @@ pub async fn node_discover(c: &mut Ctx<'_>) -> CmdResult {
         let mut text = format!("Discovered {} nodes:{}", found.len(), c.end);
         for node in &found {
             let key = vstr(node, "pubkey");
-            let name = match c.app.mc.get_contact_by_key_prefix(&key) {
+            let name = match c.app.contact_by_key_prefix(&key) {
                 Some(contact) => format!(
                     "{} {}",
                     key.chars().take(6).collect::<String>(),
@@ -632,6 +635,7 @@ pub async fn req_regions(c: &mut Ctx<'_>) -> CmdResult {
     {
         Err(_) => request_error(c, "Getting data", "Error getting data"),
         Ok(regions) => {
+            let regions = crate::util::controls::strip(&regions, true);
             if c.json {
                 c.json_line(&json!({"repeater": contact.name, "regions": regions}));
             } else {
@@ -678,14 +682,17 @@ pub async fn req_owner_info(c: &mut Ctx<'_>) -> CmdResult {
         .await
     {
         Err(_) => request_error(c, "Getting data", "Error getting data"),
-        Ok(info) if c.json => c.json_line(&to_value(&info)),
         Ok(info) => {
-            let owner = if info.owner.is_empty() {
-                String::new()
-            } else {
-                format!(", owned by {}", info.owner)
+            let info = to_value(&info);
+            if c.json {
+                c.json_line(&info);
+                return Ok(1);
+            }
+            let owner = match vstr(&info, "owner") {
+                owner if owner.is_empty() => owner,
+                owner => format!(", owned by {owner}"),
             };
-            let (name, version) = (info.name, info.firmware_version);
+            let (name, version) = (vstr(&info, "name"), vstr(&info, "firmware_version"));
             c.line(&format!("{name} runs firmware {version}{owner}"));
         }
     }
@@ -1276,7 +1283,7 @@ pub async fn req_acl(c: &mut Ctx<'_>) -> CmdResult {
                     .map(|e| {
                         let key = vstr(e, "key");
                         let mut name = format!(" [{key}] ");
-                        match c.app.mc.get_contact_by_key_prefix(&key) {
+                        match c.app.contact_by_key_prefix(&key) {
                             Some(ct) => name.push_str(&ct.name),
                             None if self_key.starts_with(&key) => name.push_str("self"),
                             None => {}
@@ -1336,7 +1343,7 @@ pub fn format_neighbours(app: &App, res: &Value, name: &str, width: usize) -> St
         .iter()
         .map(|n| {
             let key = vstr(n, "pubkey");
-            let label = match app.mc.get_contact_by_key_prefix(&key) {
+            let label = match app.contact_by_key_prefix(&key) {
                 Some(ct) if width > 60 => format!(
                     "{}{}",
                     pad_right(

@@ -531,9 +531,9 @@ fn sensor_commands(contacts: &CompletionTree) -> CompletionTree {
 
 /// Builds all candidates for the current destination.
 pub fn make_completion_dict(app: &App, to: Option<&Target>) -> CompletionTree {
-    let contacts_vec = app.mc.contacts();
+    let contacts_vec = app.contacts();
     let contacts = CompletionTree::leaves(contacts_vec.iter().map(|c| c.name.clone()));
-    let pending_vec = app.mc.pending_contacts();
+    let pending_vec = app.pending_contacts();
     let mut pending = CompletionTree::leaves(pending_vec.iter().map(|c| c.name.clone()));
     for p in &pending_vec {
         pending.leaf(p.public_key.to_string());

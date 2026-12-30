@@ -189,10 +189,14 @@ pub async fn handler_detach(c: &mut Ctx<'_>) -> CmdResult {
 }
 
 /// Where a timer's line runs (`-c<name>`): a contact, else `public`, `ch<n>`
-/// or a channel name, as the reference looks them up.
+/// or a channel name, as the reference looks them up. Reports a name that
+/// nothing has, as [`App::contact_from_arg`] does one of several contacts.
 async fn timer_target(app: &Arc<App>, name: &str) -> Result<Option<Target>, CmdError> {
     if let Some(contact) = app.contact_from_arg(name).await {
         return Ok(Some(Target::Contact(Box::new(contact))));
+    }
+    if app.is_ambiguous(name) {
+        return Ok(None);
     }
     // mc.channels[n] once the channels are fetched, an IndexError beyond them
     let cached = app.state().channels.clone();
@@ -219,9 +223,13 @@ async fn timer_target(app: &Arc<App>, name: &str) -> Result<Option<Target>, CmdE
         };
         return Ok(Some(Target::Channel { name, index }));
     }
-    Ok(app.channel_by_name(name).await.map(|chan| Target::Channel {
-        name: chan.name,
-        index: i64::from(chan.index),
+    let Some(channel) = app.channel_by_name(name).await else {
+        log::error!("Unknown contact {name}");
+        return Ok(None);
+    };
+    Ok(Some(Target::Channel {
+        name: channel.name,
+        index: i64::from(channel.index),
     }))
 }
 
@@ -281,7 +289,6 @@ pub async fn timer(c: &mut Ctx<'_>) -> CmdResult {
                 contact = Some(target);
             } else {
                 valid = false;
-                log::error!("Unknown contact {name}");
             }
         }
         if option.starts_with("-u") {
