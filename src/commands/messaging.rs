@@ -170,10 +170,9 @@ const SHOW_WAIT: Duration = Duration::from_secs(2);
 /// Shows incoming messages from now on, as json when `json` is set
 /// (`subscribe_to_msgs`).
 ///
-/// Messages already waiting are read and shown before this returns, as
-/// `meshcore_py` does with the first of them, so they come before the output
-/// of the next command; later ones are fetched when the device announces
-/// them.
+/// Messages already waiting are read and shown before this returns, so they
+/// come before the output of the next command (`meshcore_py` reads them in
+/// the background); later ones are fetched when the device announces them.
 pub async fn subscribe_to_msgs(app: &Arc<App>, json: bool) {
     let _ = app.mc.ensure_contacts(false).await;
     app.settings().json_msgs = json;

@@ -283,6 +283,9 @@ pub struct State {
     pub custom_vars: Vec<String>,
     /// Muted contacts and channels and the messages held back for them.
     pub unread: crate::unread::Unread,
+    /// The contact of the last login that worked: the chat clears it before
+    /// its `login` and stores the password only if that contact is in it.
+    pub logged_in: Option<PublicKey>,
 }
 
 impl State {
@@ -388,9 +391,6 @@ pub struct App {
     /// chat), Python's `KeyboardInterrupt`: the command handler around it
     /// reports "Cancelled", or else the chat ends.
     pub interrupted: AtomicBool,
-    /// Set by a login that worked: the chat clears it before its `login`
-    /// and stores the password only if it is set after it.
-    pub logged_in: AtomicBool,
     /// How many scripts are running, one inside the other.
     pub script_depth: AtomicUsize,
 }
@@ -414,7 +414,6 @@ impl App {
             messages_shown: tokio::sync::watch::Sender::new(0),
             has_cli_cmd: AtomicBool::new(false),
             interrupted: AtomicBool::new(false),
-            logged_in: AtomicBool::new(false),
             script_depth: AtomicUsize::new(0),
         }
     }

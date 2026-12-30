@@ -308,9 +308,7 @@ pub async fn login_contact(c: &mut Ctx<'_>, contact: &Contact, password: &str) {
         .await
     {
         Ok(_) => {
-            c.app
-                .logged_in
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            c.app.state().logged_in = Some(contact.public_key);
             if c.json {
                 c.json_indent(&json!({"login_success": true}));
             } else {

@@ -523,12 +523,12 @@ async fn login_with_stored_password(
             }
         };
     }
-    app.logged_in.store(false, Ordering::Relaxed);
+    app.state().logged_in = None;
     let key = contact.public_key.to_string();
     let args = vec!["login".to_string(), key, password.clone()];
     process_cmds(app, &args, json, sink, "\n").await;
     if typed
-        && app.logged_in.load(Ordering::Relaxed)
+        && app.state().logged_in == Some(contact.public_key)
         && let Some(file) = &password_file
     {
         store_password(file, &password)

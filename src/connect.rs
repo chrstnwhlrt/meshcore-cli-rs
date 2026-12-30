@@ -915,6 +915,12 @@ mod tests {
         assert!(is_full_address("AA:BB:CC:DD:EE:FF"));
         assert!(!is_full_address("Beta"));
     }
+
+    #[test]
+    fn device_names_cannot_drive_the_terminal() {
+        let found = entry("11:22:33:44:55:66", "MeshCore-\x1b[2JA\tl\u{9b}pha\n");
+        assert_eq!(found.shown_name(), "MeshCore-[2JAlpha");
+    }
 }
 
 #[cfg(test)]
