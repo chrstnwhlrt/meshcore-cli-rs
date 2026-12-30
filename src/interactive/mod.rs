@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
+use meshcore::Contact;
 use rustyline::error::ReadlineError;
 use tokio::sync::watch;
 
@@ -1194,7 +1195,7 @@ pub async fn process_line(
             .map_or_else(|| app.self_name(), Target::name);
         sink.write(&format!("{name}\n"));
     } else if line.starts_with('/') {
-        last_ack = process_slash_cmd(app, &line, nav.scope.clone(), json, sink, end).await?;
+        last_ack = process_slash_cmd(app, &line, nav.scope.clone(), json, sink).await?;
     } else if nav.contact.is_none()
         && let Some(text) = line.strip_prefix("public ")
     {
@@ -1206,11 +1207,10 @@ pub async fn process_line(
         match last {
             None => sink.write("No received msg yet !\n"),
             Some(Target::Channel { index, .. }) => {
-                chat_chan_msg(app, channel_slot(index)?, text, sink, end).await?;
+                chat_chan_msg(app, channel_slot(index)?, text).await?;
             }
             Some(Target::Contact(contact)) => {
-                last_ack =
-                    chat_msg(app, &Recipient::Contact(contact.clone()), text, sink, end).await?;
+                last_ack = chat_msg(app, &contact, text).await?;
                 if !last_ack {
                     nav.set_contact(Some(Target::Contact(contact)));
                 }
@@ -1251,27 +1251,14 @@ pub async fn process_line(
     Ok((nav.contact, nav.scope, last_ack))
 }
 
-/// Sends a message from the chat and waits for its ack. A text the device
-/// cannot take is reported; the reference sends it and fails silently.
+/// Sends a message from the chat and waits for its ack.
 ///
 /// # Errors
 ///
 /// A message log that cannot be written, which the reference raises.
-pub(crate) async fn chat_msg(
-    app: &App,
-    to: &Recipient,
-    text: &str,
-    sink: &mut Sink,
-    end: &str,
-) -> Result<bool, Raised> {
-    match msg_ack(app, to, text).await {
-        Ok(acked) => Ok(acked),
-        Err(SendError::Send(e)) => {
-            sink.write(&format!("Error sending message: {e}{end}"));
-            Ok(false)
-        }
-        Err(SendError::Log(e)) => Err(Raised::Other(e)),
-    }
+pub(crate) async fn chat_msg(app: &App, to: &Contact, text: &str) -> Result<bool, Raised> {
+    let to = Recipient::Contact(Box::new(to.clone()));
+    msg_ack(app, &to, text).await.map_err(Raised::Other)
 }
 
 /// The slot of a channel target, packed like `meshcore_py`'s `to_bytes(1)`
@@ -1288,21 +1275,15 @@ fn channel_slot(index: i64) -> Result<u8, Raised> {
 
 /// Sends a channel message from the chat. As in the reference, failures go
 /// unreported, except a text the device cannot take, which the reference
-/// would send cut short.
+/// would mostly send cut short.
 ///
 /// # Errors
 ///
 /// A message log that cannot be written, which the reference raises.
-async fn chat_chan_msg(
-    app: &App,
-    index: u8,
-    text: &str,
-    sink: &mut Sink,
-    end: &str,
-) -> Result<(), Raised> {
+async fn chat_chan_msg(app: &App, index: u8, text: &str) -> Result<(), Raised> {
     match send_chan_msg(app, index, text).await {
         Err(SendError::Send(e @ meshcore::Error::InvalidArgument(_))) => {
-            sink.write(&format!("Error sending message: {e}{end}"));
+            log::error!("Failed to send message: {e}");
             Ok(())
         }
         Err(SendError::Log(e)) => Err(Raised::Other(e)),
@@ -1344,16 +1325,14 @@ async fn chat_line(
             } else {
                 &text
             };
-            chat_chan_msg(app, channel_slot(*index)?, text, sink, end).await?;
+            chat_chan_msg(app, channel_slot(*index)?, text).await?;
             Ok(true)
         }
         Target::Contact(contact) => match contact_type(contact) {
             // the reference takes a contact of type 0 for a channel and
             // fails on its missing channel number
             0 => Err(Raised::Key("'chan_nb'".to_string())),
-            kind if explicit || kind == 1 => {
-                chat_msg(app, &Recipient::Contact(contact.clone()), &text, sink, end).await
-            }
+            kind if explicit || kind == 1 => chat_msg(app, contact, &text).await,
             2..=4 => {
                 let key = contact.public_key.to_string();
                 let args = vec!["cmd".to_string(), key, line.to_string()];
@@ -1373,7 +1352,6 @@ async fn process_slash_cmd(
     scope: Option<String>,
     json: bool,
     sink: &mut Sink,
-    end: &str,
 ) -> Result<bool, Raised> {
     let path = line.split(' ').next().unwrap_or_default();
     // back to the scope of the line, also to none (see App::set_scope)
@@ -1394,14 +1372,14 @@ async fn process_slash_cmd(
         if let (Some(text), Some(contact)) = (&rest, contact) {
             if matches!(contact_type(&contact), 1 | 3) {
                 // the reference drops the ack here, the prompt stays as it is
-                chat_msg(app, &Recipient::Contact(Box::new(contact)), text, sink, end).await?;
+                chat_msg(app, &contact, text).await?;
             } else {
                 sink.write("Can only send msg to chan, client or room\n");
             }
         } else if ambiguous {
             // nothing is sent, not to a channel of that name either
         } else if let (Some(text), Some(channel)) = (&rest, app.channel_by_name(&dest).await) {
-            chat_chan_msg(app, channel.index, text, sink, end).await?;
+            chat_chan_msg(app, channel.index, text).await?;
         } else if let (Some(text), "public") = (&rest, dest.as_str()) {
             // the whole line, as at root
             let cmds = ["public".to_string(), text.clone()];
@@ -1430,14 +1408,7 @@ async fn process_slash_cmd(
                     && !cmdline.is_empty()
                 {
                     if contact_type(&contact) == 1 {
-                        result = chat_msg(
-                            app,
-                            &Recipient::Contact(Box::new(contact)),
-                            &cmdline,
-                            sink,
-                            end,
-                        )
-                        .await?;
+                        result = chat_msg(app, &contact, &cmdline).await?;
                     } else {
                         let key = contact.public_key.to_string();
                         let args = vec!["cmd".to_string(), key, cmdline];

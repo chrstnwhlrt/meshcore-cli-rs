@@ -26,6 +26,12 @@ impl From<meshcore::Error> for SendError {
     }
 }
 
+impl From<String> for SendError {
+    fn from(e: String) -> Self {
+        Self::Log(e)
+    }
+}
+
 /// Adds the fields of a sent message and writes it to the message log.
 fn log_sent(
     app: &App,
@@ -34,7 +40,7 @@ fn log_sent(
     recipient: &str,
     text: &str,
     txt_type: u8,
-) -> Result<(), SendError> {
+) -> Result<(), String> {
     if let Value::Object(map) = &mut sent {
         map.insert("type".into(), json!(kind));
         map.insert("recipient".into(), json!(recipient));
@@ -43,7 +49,7 @@ fn log_sent(
         map.insert("sender".into(), json!(app.self_name()));
         map.insert("name".into(), json!(recipient));
     }
-    app.log_message(sent).map_err(SendError::Log)
+    app.log_message(sent)
 }
 
 /// Where a direct message goes: a contact or a raw key prefix.
@@ -86,14 +92,13 @@ pub async fn send_msg(app: &App, to: &Recipient, text: &str) -> Result<Value, Se
 
 /// Sends a message with retries and waits for the ack (`msg_ack`).
 ///
-/// Returns true when the message was acknowledged.
+/// Returns true when the message was acknowledged. A text the device cannot
+/// take (too long, empty or with a NUL character) is reported and not sent.
 ///
 /// # Errors
 ///
-/// A text the device cannot take (too long, empty or with a NUL
-/// character), when nothing was sent, or a message log that cannot be
-/// written.
-pub async fn msg_ack(app: &App, to: &Recipient, text: &str) -> Result<bool, SendError> {
+/// The text of the `OSError` when the message log cannot be written.
+pub async fn msg_ack(app: &App, to: &Recipient, text: &str) -> Result<bool, String> {
     let text = &crate::util::external::expand(text);
     let (max_attempts, flood_after, max_flood_attempts) = {
         let s = app.settings();
@@ -126,7 +131,10 @@ pub async fn msg_ack(app: &App, to: &Recipient, text: &str) -> Result<bool, Send
             Ok(true)
         }
         Ok(None) => Ok(false),
-        Err(e @ meshcore::Error::InvalidArgument(_)) => Err(SendError::Send(e)),
+        Err(e @ meshcore::Error::InvalidArgument(_)) => {
+            log::error!("Failed to send message: {e}");
+            Ok(false)
+        }
         Err(e) => {
             log::debug!("send_msg_with_retry: {e}");
             Ok(false)
@@ -234,8 +242,7 @@ pub async fn msg(c: &mut Ctx<'_>) -> CmdResult {
         match msg_ack(c.app, &recipient, &text).await {
             Ok(true) => {}
             Ok(false) => c.error(&json!({"ack": false}), "No ack received"),
-            Err(SendError::Send(e)) => c.line(&format!("Error sending message: {e}")),
-            Err(SendError::Log(e)) => return Err(CmdError::Failed(e)),
+            Err(e) => return Err(CmdError::Failed(e)),
         }
     } else {
         match send_msg(c.app, &recipient, &text).await {

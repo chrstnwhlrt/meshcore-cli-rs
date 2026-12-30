@@ -8,7 +8,7 @@ use meshcore::{Contact, EventKind};
 use serde_json::{Value, json};
 
 use crate::app::{App, contact_type, to_value, vint, vstr};
-use crate::commands::{Recipient, print_trace_to, process_cmds};
+use crate::commands::{print_trace_to, process_cmds};
 use crate::display::type_name;
 use crate::output::Sink;
 use crate::paths;
@@ -712,15 +712,9 @@ pub async fn apply_command_to_contacts(
             Box::pin(process_cmds(app, &args, json, &mut buffer, "")).await;
         } else if line.starts_with("send") || line.starts_with('"') {
             let text = crate::util::text::send_text(line).unwrap_or(line);
-            super::chat_msg(
-                app,
-                &Recipient::Contact(Box::new(contact.clone())),
-                strip_outer_quotes(text),
-                &mut buffer,
-                "",
-            )
-            .await
-            .map_err(FilterError::Raised)?;
+            super::chat_msg(app, &contact, strip_outer_quotes(text))
+                .await
+                .map_err(FilterError::Raised)?;
         } else if matches!(contact_type(&contact), 2..=4) {
             let args = vec![
                 "cmd".to_string(),
