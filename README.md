@@ -107,9 +107,9 @@ meshcore-cli-rs -s /dev/ttyUSB0 apply_to "t=2,u>1d,d" "cn trace"
 
 `apply_to` takes the filter and the commands as two arguments, so both need quotes in a shell when they contain spaces or `>`.
 
-### Contacts
+### Contacts and received text
 
-A contact is given by its name, in upper or lower case, or by the first characters of its public key. A name that several contacts have, or that is also the start of another contact's key, is refused, and the error lists the keys of those contacts. From 12 characters on, which is what `lc` shows, the start of a key always counts before a name. In chat mode `to` with such a name keeps the current destination, and commands typed at a contact go to that very contact, whoever else has its name.
+A contact is given by its name, in upper or lower case, or by the first characters of its public key. A name that several contacts have, or that is also the start of another contact's key, is refused: nothing is sent, `to` in chat mode keeps the current destination, and the error lists the keys of those contacts. From 12 characters on, which is what `lc` shows, the start of a key always counts before a name. Commands typed at a contact in chat mode go to that very contact, whoever else has its name.
 
 Names, messages and replies come from the nodes of others. Control characters in them are removed before anything is shown, stored or handed to a program, so that a received text cannot drive the terminal. Messages keep their tabs and line breaks, and their further lines are indented so that none of them looks like a message of its own; JSON has the text without the indentation.
 
